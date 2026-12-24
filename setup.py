@@ -56,10 +56,11 @@ class BuildWithViewer(BuildExtension):
 
 
 package, viewer = Path("instantgs"), Path("viewer")
-context_source = package / "interface/context.cpp"
+context_source, loader_source = package / "interface/context.cpp", package / "interface/image_loader.cpp"
 files = [*package.rglob("*"), *viewer.glob("*"), *viewer.glob("third_party/**/*")]
 # Ninja starts jobs in this order: the CUDA files take longest.
-sources = sorted((str(path) for path in files if path.suffix in {".cpp", ".cu"} and path != context_source),
+sources = sorted((str(path) for path in files
+                  if path.suffix in {".cpp", ".cu"} and path not in (context_source, loader_source)),
                  key=lambda path: (path.endswith(".cpp"), path))
 headers = sorted(str(path) for path in files if path.suffix in {".h", ".cuh"})
 host_flags = ("-O3", "-D__CUDA_NO_HALF_OPERATORS__", "-D__CUDA_NO_HALF_CONVERSIONS__",
@@ -70,6 +71,9 @@ extension = CUDAExtension(name="_instantgs", sources=sources,
     depends=headers, extra_compile_args={"nvcc": ["-O3"], "cxx": list(host_flags)})
 context = Extension("instantgs_cuda_context", sources=[str(context_source)], language="c++",
                     include_dirs=list(extension.include_dirs), libraries=["dl"], extra_compile_args=list(host_flags))
+image_loader = Extension("instantgs_image_loader", sources=[str(loader_source)], language="c++",
+                         include_dirs=list(extension.include_dirs), library_dirs=[str(prefix / "lib")],
+                         libraries=["jpeg", "deflate"], extra_compile_args=list(host_flags))
 setup(name="instantgs", packages=["instantgs"],
-      ext_modules=[extension, context], scripts=["viewer/instantgs-viewer"],
+      ext_modules=[extension, context, image_loader], scripts=["viewer/instantgs-viewer"],
       cmdclass={"build_ext": BuildWithViewer})

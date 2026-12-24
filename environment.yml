@@ -19,5 +19,7 @@ dependencies:
   - pytorch=2.8.0=cuda129*
   - pillow=12.3.0
   - numpy
+  - libdeflate
+  - libjpeg-turbo
   - pip:
     - .

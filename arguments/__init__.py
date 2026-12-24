@@ -15,6 +15,8 @@ def add_scene_arguments(parser, *, training):
     group.add_argument("--source_path", "-s", type=str, default="" if training else None)
     group.add_argument("--model_path", "-m", type=str, default="" if training else None)
     group.add_argument("--images", "-i", type=str, default="images" if training else None)
+    group.add_argument("--resolution", "-r", type=int, default=-1 if training else None,
+                       help="1, 2, 4 or 8 divides the size, another value is the width, -1 limits it to 1600")
     group.add_argument("--white_background", "-w", action="store_true", default=False if training else None)
     group.add_argument("--eval", action="store_true", default=False if training else None)
     if training:
@@ -129,7 +131,7 @@ def get_combined_args(parser : ArgumentParser, argv):
     with open(cfgfilepath) as cfg_file:
         saved = json.load(cfg_file)
     overrides = {name: value for name, value in vars(args).items() if value is not None}
-    vars(args).update(saved, **overrides)
+    vars(args).update({"resolution": -1, **saved, **overrides})
     return args
 
 
@@ -150,6 +152,7 @@ def check_arguments(jobs):
             raise ValueError("the following arguments are required: --source_path/-s, --images/-i")
         check_option(not (opt.model_path and os.path.lexists(os.path.join(opt.model_path, POINT_CLOUD_DIR))),
                      "--model_path/-m", f"a folder without {POINT_CLOUD_DIR}", repr(opt.model_path))
+        check_option(opt.resolution == -1 or opt.resolution >= 1, "--resolution/-r", "-1 or at least 1", opt.resolution)
         check_option(0 < opt.pcd_init_opacity < 1, "--pcd_init_opacity", "in (0, 1)", opt.pcd_init_opacity)
         check_option(0 <= opt.prune_max_scale < math.inf, "--prune_max_scale", "finite and at least 0",
                      opt.prune_max_scale)

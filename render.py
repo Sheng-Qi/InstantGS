@@ -89,6 +89,8 @@ def report_fps(model_path, method, name, render_times):
 
 def check_render_arguments(jobs):
     for args in jobs:
+        check_option(args.resolution == -1 or args.resolution >= 1, "--resolution/-r", "-1 or at least 1",
+                     args.resolution)
         check_option(args.iteration >= -1, "--iteration", "at least -1", args.iteration)
         check_option(args.render_train or not args.skip_test, "--skip_test", "used with --render_train",
                      "no --render_train")

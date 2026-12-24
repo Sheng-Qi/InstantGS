@@ -8,7 +8,7 @@ import torch
 from PIL import Image
 from instantgs import Camera as NativeCamera, camera_upload
 from utils.graphics_utils import camera_to_world, fov2focal
-from utils.image_prefetch import decode_rgb, target_resolution
+from utils.image_prefetch import decode_rgb, image_shape
 from utils.system_utils import worker_count
 
 
@@ -30,7 +30,8 @@ def load_image_cpu(cam_info, *, prefetch):
     array = prefetch.take(cam_info.image_path)
     if array is None:
         with Image.open(cam_info.image_path) as image:
-            array = decode_rgb(image, target_resolution(image.size)).copy()
+            array = np.empty(image_shape(image.size, prefetch.resolution), np.uint8)
+            decode_rgb(image, array)
     return torch.from_numpy(array)
 
 

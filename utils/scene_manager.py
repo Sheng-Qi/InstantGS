@@ -12,7 +12,7 @@ class SceneManager:
         self.prefetched = {0: self.start_prefetch(jobs[0])}
 
     def start_prefetch(self, job):
-        prefetch = ImagePrefetch(self.pool)
+        prefetch = ImagePrefetch(self.pool, job.resolution)
         cam_extrinsics = prefetch.start(os.path.abspath(job.source_path), job.images) if self.training else None
         return prefetch, cam_extrinsics
 

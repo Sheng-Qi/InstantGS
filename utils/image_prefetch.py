@@ -12,6 +12,7 @@ from functools import lru_cache
 from multiprocessing import get_context
 import numpy as np
 from PIL import Image
+from instantgs_image_loader import decode_image
 from utils.colmap import read_extrinsics_binary, sparse_directory
 
 
@@ -28,18 +29,17 @@ def decode_worker_init():
         os._exit(0)
 
 
-def target_resolution(size):
+def image_shape(size, resolution):
     width, height = size
-    scale = width / 1600 if width > 1600 else 1
-    return int(width / scale), max(1, int(height / scale))
+    if resolution in (1, 2, 4, 8):
+        return 3, max(1, round(height / resolution)), max(1, round(width / resolution))
+    scale = width / resolution if resolution != -1 else max(1, width / 1600)
+    return 3, max(1, int(height / scale)), int(width / scale)
 
 
-def decode_rgb(image, resolution):
-    if image.mode != "RGB":
-        image = image.convert("RGB")
-    if image.size != resolution:
-        image = image.resize(resolution)
-    return np.array(image).transpose(2, 0, 1)
+def decode_rgb(image, output):
+    if not decode_image(np.fromfile(image.filename, np.uint8), output):
+        output[:] = np.asarray(image.convert("RGB").resize(output.shape[:0:-1])).transpose(2, 0, 1)
 
 
 @lru_cache(maxsize=1)
@@ -50,24 +50,19 @@ def shared_block(descriptor_path, inode):
     return block
 
 
-def decode_worker(block, index, path, size):
+def decode_worker(block, index, path, size, resolution):
     with Image.open(path) as image:
         if image.size != size:
             return False
-        _, height, width = shape = image_shape(size)
-        view = np.ndarray(shape, np.uint8, buffer=shared_block(*block), offset=index * math.prod(shape))
-        view[:] = decode_rgb(image, (width, height))
+        shape = image_shape(size, resolution)
+        decode_rgb(image, np.ndarray(shape, np.uint8, buffer=shared_block(*block), offset=index * math.prod(shape)))
     return True
 
 
-def image_shape(size):
-    width, height = target_resolution(size)
-    return 3, height, width
-
-
 class ImagePrefetch:
-    def __init__(self, pool):
+    def __init__(self, pool, resolution):
         self.pool = pool
+        self.resolution = resolution
         self.pending = {}
 
     def start(self, source, images):
@@ -81,7 +76,7 @@ class ImagePrefetch:
             return
         with Image.open(paths[0]) as image:
             size = image.size
-        self.shape = image_shape(size)
+        self.shape = image_shape(size, self.resolution)
         folder = "/dev/shm"
         needed, free = len(paths) * math.prod(self.shape), shutil.disk_usage(folder).free
         if needed > free:
@@ -91,7 +86,7 @@ class ImagePrefetch:
         self.block = mmap.mmap(self.file.fileno(), 0)
         block = f"/proc/{os.getpid()}/fd/{self.file.fileno()}", os.fstat(self.file.fileno()).st_ino
         for index, path in enumerate(paths):
-            self.pending[path] = index, self.pool.submit(decode_worker, block, index, path, size)
+            self.pending[path] = index, self.pool.submit(decode_worker, block, index, path, size, self.resolution)
 
     def take(self, path):
         index, future = self.pending[path]
