@@ -4,12 +4,19 @@
 #include "common/gaussian.cuh"
 #include <cuda_fp8.h>
 
-__host__ __device__ __forceinline__ long long shExponentWordOffset(const int word, const long long stride,
-	const long long block_first_gaussian)
+template <int ROWS, typename T>
+__host__ __device__ __forceinline__ T* recordRow(T* records, const int row, const long long gaussian)
 {
-	return (long long)(word >> kShExponentWordIndexBits) * stride + block_first_gaussian
-		+ kShExponentWordBytes * (word & (kShExponentWordsPerPlane - 1));
+	return records + exponentBlockFirstGaussian(gaussian) * ROWS + row * kExponentBlockGaussians;
 }
+
+// Each SH coefficient stores a row pair of interleaved red and green values, then a blue row.
+template <typename T>
+__host__ __device__ __forceinline__ T* shRestRow(T* sh_rest, const int coefficient, const long long gaussian)
+{
+	return recordRow<kShRestRows>(sh_rest, coefficient * kShChannels, gaussian);
+}
+constexpr int kShBlueOffset = 2 * kExponentBlockGaussians;
 
 __forceinline__ __device__ float shRestScale(const unsigned int word, const int k)
 {
@@ -29,18 +36,17 @@ __device__ __forceinline__ signed char unpackShRedGreen(const unsigned short red
 
 struct ShRestReader {
 	const signed char* sh_rest;
-	long long N;
 	int idx;
-	__forceinline__ __device__ ShRestReader(const signed char* sh_rest_, long long N_, int idx_)
-		: sh_rest(sh_rest_), N(N_), idx(idx_) {}
+	__forceinline__ __device__ ShRestReader(const signed char* sh_rest_, int idx_) : sh_rest(sh_rest_), idx(idx_) {}
 	__forceinline__ __device__ vec3 operator[](int c) const {
 		const unsigned int word = *reinterpret_cast<const unsigned int*>(
-			sh_rest + kShRestValues * N + shExponentWordOffset(c, N, exponentBlockFirstGaussian(idx)));
-		const signed char* const coefficient = sh_rest + (long long)c * kShChannels * N;
-		const unsigned short red_green = reinterpret_cast<const unsigned short*>(coefficient)[idx];
+			recordRow<kShRestRows>(sh_rest, kShRestValues, idx) + c * kShExponentWordBytes);
+		const signed char* const coefficient = shRestRow(sh_rest, c, idx);
+		const int lane = idx & (kExponentBlockGaussians - 1);
+		const unsigned short red_green = reinterpret_cast<const unsigned short*>(coefficient)[lane];
 		return vec3(__fmul_rn((float)unpackShRedGreen(red_green, 0), shRestScale(word, 0)),
 			__fmul_rn((float)unpackShRedGreen(red_green, 1), shRestScale(word, 1)),
-			__fmul_rn((float)coefficient[2 * N + idx], shRestScale(word, 2)));
+			__fmul_rn((float)coefficient[kShBlueOffset + lane], shRestScale(word, 2)));
 	}
 };
 

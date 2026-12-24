@@ -37,85 +37,37 @@ void checkFieldElements(const long long elements, const char* what)
 		std::numeric_limits<int>::max(), ", got ", elements);
 }
 
-template <typename Plan, typename Describe, typename Launch>
-void launchFieldWaves(const size_t count, const int threads, const Describe& describe, const Launch& launch)
+long long planZero(ZeroPlan& plan, const std::vector<at::Tensor>& tensors, const int threads)
 {
-	size_t base = 0;
-	do
+	plan.count = static_cast<int>(tensors.size());
+	long long blocks = 0;
+	for (size_t i = 0; i < tensors.size(); ++i)
 	{
-		Plan plan{};
-		long long blocks = 0;
-		const size_t stop = std::min(count, base + std::extent<decltype(Plan::fields)>::value);
-		for (size_t i = base; i < stop; ++i)
-		{
-			auto& field = plan.fields[plan.count++];
-			const long long items = describe(field, i);
-			field.block_begin = static_cast<decltype(field.block_begin)>(blocks);
-			blocks += blocksFor(items, threads);
-		}
-		launch(plan, blocks, base == 0);
-		base = stop;
-	} while (base < count);
+		const auto& tensor = tensors[i];
+		const auto words = static_cast<long long>(tensor.nbytes() / sizeof(unsigned int));
+		plan.fields[i] = {static_cast<unsigned int*>(tensor.data_ptr()), words, blocks};
+		blocks += blocksFor(zeroWindows16(reinterpret_cast<uintptr_t>(tensor.data_ptr()), words), threads);
+	}
+	return blocks;
 }
 
-// Bytes per Gaussian along axis 0, or per element of each plane along axis 1.
-struct StorageGeometry { long long planes, element_bytes; };
-StorageGeometry storageGeometry(const at::Tensor& t, const int64_t gaussian_dim)
+void describeIndexedGaussianField(IndexedGaussianField& f, const at::Tensor& src, const at::Tensor& dst,
+	const unsigned int targets)
 {
-	long long element_bytes = t.element_size();
-	for (int64_t k = gaussian_dim + 1; k < t.dim(); ++k) element_bytes *= t.size(k);
-	return {gaussian_dim == 0 ? 1 : t.size(0), element_bytes};
-}
-
-unsigned int describeZeroGaussianRangeField(
-	ZeroGaussianRangeField& f, const at::Tensor& t, const int64_t gaussian_dim, const unsigned int appended)
-{
-	f.dst = static_cast<unsigned char*>(t.data_ptr());
-	f.gaussian_capacity = static_cast<unsigned int>(t.size(gaussian_dim));
-	const auto [planes, element_bytes] = storageGeometry(t, gaussian_dim);
-	f.element_bytes = static_cast<unsigned int>(element_bytes);
-	const unsigned int align = elementChunkBytes(f.dst, f.dst, f.element_bytes);
-	const long long windows = zeroWindowsFor(static_cast<long long>(appended) * element_bytes, align);
-	const long long total = windows * planes;
-	checkFieldElements(total, "zero_gaussian_range");
-	f.range_windows = divisor(static_cast<unsigned int>(windows));
-	f.total = static_cast<unsigned int>(total);
-	return f.total;
-}
-
-unsigned int describeIndexedGaussianField(IndexedGaussianField& f, const at::Tensor& src, const at::Tensor& dst,
-	const int64_t gaussian_dim, const unsigned int targets, const char* what)
-{
-	const int elem = static_cast<int>(src.element_size());
 	f.src = static_cast<const unsigned char*>(src.data_ptr());
 	f.dst = static_cast<unsigned char*>(dst.data_ptr());
-	f.gaussian_dim = static_cast<int>(gaussian_dim);
-	f.src_gaussians = static_cast<unsigned int>(src.size(gaussian_dim));
-	f.dst_gaussians = static_cast<unsigned int>(dst.size(gaussian_dim));
-	const StorageGeometry geometry = storageGeometry(src, gaussian_dim);
-	f.outer = static_cast<unsigned int>(geometry.planes);
-	f.element_bytes = static_cast<unsigned int>(geometry.element_bytes);
-	long long total = 0;
-	if (gaussian_dim == 0)
-	{
-		f.chunk = elementChunkBytes(f.src, f.dst, f.element_bytes);
-		f.chunks_per_gaussian = divisor(f.element_bytes / f.chunk);
-		total = static_cast<long long>(targets) * f.chunks_per_gaussian.d;
-	}
-	else
-	{
-		f.chunk = static_cast<unsigned int>(elem);
-		f.chunks_per_gaussian = divisor(1u);
-		total = static_cast<long long>(targets) * f.outer;
-	}
-	checkFieldElements(total, what);
+	f.element_bytes = static_cast<unsigned int>(src.nbytes() / src.size(0));
+	f.chunk = elementChunkBytes(f.src, f.dst, f.element_bytes);
+	f.chunks_per_gaussian = divisor(f.element_bytes / f.chunk);
+	const long long total = static_cast<long long>(targets) * f.chunks_per_gaussian.d;
+	checkFieldElements(total, "gather_gaussians");
 	f.total = static_cast<unsigned int>(total);
-	return f.total;
 }
 
 struct ShAdamGatherPair
 {
 	const at::Tensor *src_state, *dst_state, *src_exponents, *dst_exponents;
+	unsigned int coefficients;
 	bool moment_reset;
 };
 
@@ -124,13 +76,7 @@ unsigned int describeShAdamField(MomentResetField &f, const ShAdamGatherPair &p,
 	const at::Tensor &src_state = *p.src_state, &dst_state = *p.dst_state;
 	f.src = static_cast<const unsigned char*>(src_state.data_ptr());
 	f.dst = static_cast<unsigned char*>(dst_state.data_ptr());
-	f.gaussian_dim = 1;
-	f.src_gaussians = static_cast<unsigned int>(src_state.size(1));
-	f.dst_gaussians = static_cast<unsigned int>(dst_state.size(1));
-	f.outer = static_cast<unsigned int>(src_state.size(0));
-	f.element_bytes = 4u;
-	f.chunk = 4u;
-	f.chunks_per_gaussian = divisor(1u);
+	f.coefficients = p.coefficients;
 	f.mode = p.moment_reset ? GatherMode::ZeroResetGaussians : GatherMode::Copy;
 	f.total = wholeExponentBlocks(m);
 	return f.total;
@@ -151,13 +97,13 @@ void gatherGaussiansWave(const std::vector<GatherCopy>& copies, size_t begin, si
 		for (size_t i = begin; i < stop; ++i)
 		{
 			auto& field = plan.fields[plan.count++];
-			const auto& [tensors, gaussian_dim, mode] = copies[i];
-			describeIndexedGaussianField(field, tensors.first, tensors.second, gaussian_dim, m, "gather_gaussians");
+			const auto& [tensors, mode] = copies[i];
+			describeIndexedGaussianField(field, tensors.first, tensors.second, m);
 			field.mode = mode;
 			if (mode == GatherMode::ShRest)
 			{
 				field.total = wholeExponentBlocks(m);
-				field.sh_rest_coefficients = sh_rest_coefficients;
+				field.coefficients = sh_rest_coefficients;
 			}
 			field.block_begin = static_cast<unsigned int>(blocks);
 			blocks += blocksFor(static_cast<long long>(field.total), kGatherGaussiansThreads);
@@ -216,56 +162,27 @@ void gatherGaussianAdamStatesWave(const std::vector<const GatherState*> &pairs, 
 
 template <bool CEILING>
 void launchOpacityUpdateAndZeroMoments(at::Tensor &opacity, const double value,
-	const std::vector<at::Tensor> &moment_tensors, const std::vector<int64_t> &gaussian_dims, at::Tensor *slot)
+	const std::vector<at::Tensor> &moment_tensors, at::Tensor *slot)
 {
 	const long long n = opacity.numel();
 	const bool has_slot = slot != nullptr && slot->numel() > 0;
 	const unsigned int value_blocks = CEILING || value != 1.0
 		? static_cast<unsigned int>(blocksFor(n, kOpacityUpdateThreads)) : 0u;
-	launchFieldWaves<ZeroGaussianRangePlan>(moment_tensors.size(), kOpacityUpdateThreads,
-		[&](ZeroGaussianRangeField& field, const size_t i) {
-			return describeZeroGaussianRangeField(field, moment_tensors[i], gaussian_dims[i], static_cast<unsigned int>(n));
-		}, [&](const ZeroGaussianRangePlan& plan, const long long zero_blocks, const bool first) {
-			const unsigned int values = first ? value_blocks : 0u;
-			const long long blocks = values + zero_blocks;
-			if (blocks > 0)
-				updateOpacityAndZeroMoments(CEILING, plan, values, opacity.data_ptr<STORAGE::Parameter>(),
-					static_cast<float>(value), static_cast<unsigned int>(n), has_slot ? slot->data_ptr<int>() : nullptr,
-					static_cast<unsigned int>(blocks), c10::cuda::getCurrentCUDAStream());
-		});
+	ZeroPlan plan{};
+	const long long blocks = value_blocks + planZero(plan, moment_tensors, kOpacityUpdateThreads);
+	if (blocks > 0)
+		updateOpacityAndZeroMoments(CEILING, plan, value_blocks, opacity.data_ptr<STORAGE::Parameter>(),
+			static_cast<float>(value), static_cast<unsigned int>(n), has_slot ? slot->data_ptr<int>() : nullptr,
+			static_cast<unsigned int>(blocks), c10::cuda::getCurrentCUDAStream());
 }
 }
 
 void ZeroTensorsCUDA(const std::vector<at::Tensor> &tensors)
 {
 	ZeroPlan plan{};
-	plan.count = static_cast<int>(tensors.size());
-	long long block_begin = 0;
-	for (size_t i = 0; i < tensors.size(); ++i)
-	{
-		const auto &tensor = tensors[i];
-		const auto words = static_cast<long long>(tensor.nbytes() / sizeof(unsigned int));
-		plan.fields[i] = {static_cast<unsigned int*>(tensor.data_ptr()), words, block_begin};
-		block_begin += blocksFor(zeroWindows16(reinterpret_cast<uintptr_t>(tensor.data_ptr()), words),
-			kZeroTensorThreads);
-	}
-	if (block_begin > 0)
-		zeroTensors(plan, static_cast<unsigned int>(block_begin), c10::cuda::getCurrentCUDAStream());
-}
-
-void ZeroGaussianRangeCUDA(const std::vector<at::Tensor> &tensors, const std::vector<int64_t> &gaussian_dims,
-	const int64_t append_begin, const int64_t append_end)
-{
-	const unsigned int appended = static_cast<unsigned int>(append_end - append_begin);
-	launchFieldWaves<ZeroGaussianRangePlan>(tensors.size(), kZeroGaussianRangeThreads,
-		[&](ZeroGaussianRangeField& field, const size_t i) {
-			return describeZeroGaussianRangeField(field, tensors[i], gaussian_dims[i], appended);
-		}, [&](const ZeroGaussianRangePlan& plan, const long long blocks, bool) {
-			if (blocks > 0)
-				zeroGaussianRange(plan, static_cast<unsigned int>(append_begin), appended,
-					static_cast<unsigned int>(blocks),
-					c10::cuda::getCurrentCUDAStream());
-		});
+	const long long blocks = planZero(plan, tensors, kZeroTensorThreads);
+	if (blocks > 0)
+		zeroTensors(plan, static_cast<unsigned int>(blocks), c10::cuda::getCurrentCUDAStream());
 }
 
 void GatherGaussiansMappedCUDA(const GatherArgs& gather, const at::Tensor &indices,
@@ -289,7 +206,8 @@ void GatherGaussiansMappedCUDA(const GatherArgs& gather, const at::Tensor &indic
 		{
 			const auto& [group, moments, exponents] = state;
 			if (group == MomentGroup::Sh)
-				sh_adam = {&moments.first, &moments.second, &exponents.first, &exponents.second, gather.moment_reset};
+				sh_adam = {&moments.first, &moments.second, &exponents.first, &exponents.second,
+					static_cast<unsigned int>(gather.adam_coefficients), gather.moment_reset};
 			else
 				adam_pairs.push_back(&state);
 		}
@@ -303,56 +221,22 @@ void GatherGaussiansMappedCUDA(const GatherArgs& gather, const at::Tensor &indic
 	}
 }
 
-namespace
-{
-void copyStoragePlanes(const unsigned char* src, unsigned char* dst, const long long planes,
-	const unsigned long long src_plane_bytes, const unsigned long long dst_plane_bytes,
-	const unsigned long long copy_bytes, const unsigned long long dst_bytes)
+void CopyStorageRangeCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t elements,
+	const bool zero_tail)
 {
 	CopyStorageRangeField f{};
-	f.src = src;
-	f.dst = dst;
-	f.src_plane_bytes = src_plane_bytes;
-	f.dst_plane_bytes = dst_plane_bytes;
-	f.copy_bytes = copy_bytes;
-	const unsigned long long aligns[] = {static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(f.src)),
-		static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(f.dst)), f.src_plane_bytes, f.dst_plane_bytes};
-	f.chunk = commonChunkBytes(aligns, 4);
-	const long long elements = static_cast<long long>((dst_bytes + f.chunk - 1) / f.chunk);
-	const long long total = planes * elements;
+	f.src = static_cast<const unsigned char*>(source.data_ptr());
+	f.dst = static_cast<unsigned char*>(destination.data_ptr());
+	const auto element_bytes = static_cast<unsigned int>(destination.nbytes() / destination.size(0));
+	f.copy_bytes = static_cast<unsigned long long>(elements) * element_bytes;
+	f.chunk = elementChunkBytes(f.src, f.dst, 16u);
+	const unsigned long long bytes = zero_tail ? destination.nbytes() : f.copy_bytes;
+	const long long total = static_cast<long long>((bytes + f.chunk - 1) / f.chunk);
 	checkFieldElements(total, "copy_storage_range");
-	f.plane_elements = divisor(static_cast<unsigned int>(elements));
 	f.total = static_cast<unsigned int>(total);
 	const long long blocks = blocksFor(total, kCopyStorageThreads);
 	if (blocks > 0)
 		copyStorageRange(f, static_cast<unsigned int>(blocks), c10::cuda::getCurrentCUDAStream());
-}
-}
-
-void CopyStorageRangeCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t gaussian_dim,
-	const int64_t elements, const bool zero_tail)
-{
-	const auto [planes, element_bytes] = storageGeometry(source, gaussian_dim);
-	const auto src_plane_bytes = static_cast<unsigned long long>(source.size(gaussian_dim) * element_bytes);
-	const auto dst_plane_bytes = static_cast<unsigned long long>(destination.size(gaussian_dim) * element_bytes);
-	const auto copy_bytes = static_cast<unsigned long long>(elements * element_bytes);
-	copyStoragePlanes(static_cast<const unsigned char*>(source.data_ptr()),
-		static_cast<unsigned char*>(destination.data_ptr()), planes, src_plane_bytes, dst_plane_bytes, copy_bytes,
-		zero_tail ? dst_plane_bytes : copy_bytes);
-}
-
-void CopyShRestBlocksCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t gaussian_count)
-{
-	const auto* src = static_cast<const unsigned char*>(source.data_ptr());
-	auto* dst = static_cast<unsigned char*>(destination.data_ptr());
-	const auto src_stride = static_cast<unsigned long long>(source.stride(0));
-	const auto dst_stride = static_cast<unsigned long long>(destination.stride(0));
-	const auto copied = static_cast<unsigned long long>(gaussian_count);
-	copyStoragePlanes(src, dst, kShRestCoefficients, 3 * src_stride, 3 * dst_stride, 2 * copied, 2 * dst_stride);
-	copyStoragePlanes(src + 2 * src_stride, dst + 2 * dst_stride, kShRestCoefficients, 3 * src_stride, 3 * dst_stride,
-		copied, dst_stride);
-	copyStoragePlanes(src + kShRestValues * src_stride, dst + kShRestValues * dst_stride, kShRestExponentRows,
-		src_stride, dst_stride, copied, dst_stride);
 }
 
 void CompactProbeTensorsCUDA(const std::vector<at::Tensor> &sources, const std::vector<at::Tensor> &destinations,
@@ -387,16 +271,15 @@ void CompactProbeTensorsCUDA(const std::vector<at::Tensor> &sources, const std::
 		static_cast<unsigned int>(blocks), c10::cuda::getCurrentCUDAStream());
 }
 
-void DecayOpacityCUDA(at::Tensor &opacity, const double decay, const std::vector<at::Tensor> &moment_tensors,
-	const std::vector<int64_t> &gaussian_dims)
+void DecayOpacityCUDA(at::Tensor &opacity, const double decay, const std::vector<at::Tensor> &moment_tensors)
 {
-	launchOpacityUpdateAndZeroMoments<false>(opacity, decay, moment_tensors, gaussian_dims, nullptr);
+	launchOpacityUpdateAndZeroMoments<false>(opacity, decay, moment_tensors, nullptr);
 }
 
 void ResetOpacityCUDA(at::Tensor &opacity, const double ceiling,
-	const std::vector<at::Tensor> &moment_tensors, const std::vector<int64_t> &gaussian_dims, at::Tensor &slot)
+	const std::vector<at::Tensor> &moment_tensors, at::Tensor &slot)
 {
-	launchOpacityUpdateAndZeroMoments<true>(opacity, ceiling, moment_tensors, gaussian_dims, &slot);
+	launchOpacityUpdateAndZeroMoments<true>(opacity, ceiling, moment_tensors, &slot);
 }
 
 void AssignProbeSlotsCUDA(at::Tensor &slots, const int64_t first)
@@ -413,8 +296,8 @@ InitialAttributes CreateFromPcdCUDA(
 	const int64_t n = dist2.numel();
 	const int64_t gaussian_count = wholeExponentBlocks(n);
 	const auto options = colors.options().dtype(kParamDtype);
-	at::Tensor features_dc = at::empty({3, gaussian_count}, options);
-	at::Tensor sh_rest = at::empty({kShRestRows, gaussian_count}, options.dtype(at::kChar));
+	at::Tensor features_dc = at::empty({n, 1, 3}, options);
+	at::Tensor sh_rest = at::empty({gaussian_count, kShRestRows}, options.dtype(at::kChar));
 	at::Tensor scales = at::empty({n, 3}, options);
 	at::Tensor rots = at::empty({n, 4}, options);
 	at::Tensor opacity_logits = at::empty({n, 1}, options);
@@ -430,10 +313,9 @@ void AppendBboxFacesCUDA(at::Tensor &xyz, at::Tensor &features_dc, at::Tensor &s
 	at::Tensor &scaling, at::Tensor &rotation, at::Tensor &opacity, const int64_t start,
 	const std::vector<double> &low, const std::vector<double> &high, const int64_t grid, const double opacity_value)
 {
-	const int64_t capacity = xyz.size(0);
 	const int64_t end = wholeExponentBlocks(start + bboxFaceCells(grid));
 	BboxFaceGaussians gaussians{xyz.data_ptr<float>(), features_dc.data_ptr<float>(), sh_rest.data_ptr<int8_t>(),
-		scaling.data_ptr<float>(), rotation.data_ptr<float>(), opacity.data_ptr<float>(), capacity, start, end,
+		scaling.data_ptr<float>(), rotation.data_ptr<float>(), opacity.data_ptr<float>(), start, end,
 		wholeExponentBlocks(start)};
 	const auto bound = [](const std::vector<double> &v) {
 		return make_float3(static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2])); };
@@ -441,15 +323,15 @@ void AppendBboxFacesCUDA(at::Tensor &xyz, at::Tensor &features_dc, at::Tensor &s
 		c10::cuda::getCurrentCUDAStream());
 }
 
-ScratchKey scratchKey(std::vector<int64_t> shape, at::ScalarType dtype, int64_t dim, StorageTensor state_tensor)
+ScratchKey scratchKey(std::vector<int64_t> shape, at::ScalarType dtype, StorageTensor state_tensor)
 {
-	shape.erase(shape.begin() + dim);
-	return {std::move(shape), dtype, dim, state_tensor};
+	shape.erase(shape.begin());
+	return {std::move(shape), dtype, state_tensor};
 }
 
-ScratchKey scratchKey(const at::Tensor& tensor, int64_t dim, StorageTensor state_tensor)
+ScratchKey scratchKey(const at::Tensor& tensor, StorageTensor state_tensor)
 {
-	return scratchKey(tensor.sizes().vec(), tensor.scalar_type(), dim, state_tensor);
+	return scratchKey(tensor.sizes().vec(), tensor.scalar_type(), state_tensor);
 }
 
 namespace
@@ -461,12 +343,12 @@ at::Tensor zerosLike(const at::Tensor& source)
 	return zeros;
 }
 
-at::Tensor storageScratch(const ScratchTensors& scratch, const ScratchKey& key, const at::Tensor& source, int64_t dim)
+at::Tensor storageScratch(const ScratchTensors& scratch, const ScratchKey& key, const at::Tensor& source, bool zero)
 {
 	const auto buffer = scratch.find(key);
-	if (buffer != scratch.end() && buffer->second.size(dim) >= source.size(dim))
+	if (buffer != scratch.end() && buffer->second.size(0) >= source.size(0))
 		return buffer->second;
-	return dim == 1 ? zerosLike(source) : at::empty(source.sizes(), source.options());
+	return zero ? zerosLike(source) : at::empty(source.sizes(), source.options());
 }
 }
 
@@ -491,7 +373,7 @@ PreparedGather prepareGather(const instantgs::TrainingStorage& storage, const Ga
 			auto source = tensor;
 			if (!previous.defined())
 			{
-				rotation.first = storageScratch(storage.scratch, scratch_key, source, slot.gaussian_dim);
+				rotation.first = storageScratch(storage.scratch, scratch_key, source, shRecords(slot.tensor));
 				previous = rotation.first;
 				rotation.tensors.reserve(tensors.size());
 			}
@@ -499,16 +381,11 @@ PreparedGather prepareGather(const instantgs::TrainingStorage& storage, const Ga
 			if (mode)
 			{
 				const auto copy_mode = request.moment_reset || *mode == GatherMode::ShRest ? *mode : GatherMode::Copy;
-				wave.copies.push_back({{std::move(source), std::move(destination)}, slot.gaussian_dim, copy_mode});
+				wave.copies.push_back({{std::move(source), std::move(destination)}, copy_mode});
 			}
 			else if (!request.skip_moments)
 			{
 				const auto& [group, moments] = std::get<GatherAdamField>(slot.field);
-				if (group == MomentGroup::Sh && moments)
-				{
-					source = source.slice(0, 0, ADAM::sh_rest::statePlanes(request.adam_coefficients));
-					destination = destination.slice(0, 0, ADAM::sh_rest::statePlanes(request.adam_coefficients));
-				}
 				auto state = std::find_if(wave.states.begin(), wave.states.end(),
 					[&](const GatherState& entry) { return entry.group == group; });
 				auto& pair = state == wave.states.end() ? wave.states.emplace_back(GatherState{group, {}, {}}) : *state;
@@ -522,6 +399,7 @@ PreparedGather prepareGather(const instantgs::TrainingStorage& storage, const Ga
 			plan.rotation.push_back(std::move(rotation));
 	}
 	plan.args = {.waves = std::move(waves), .sh_rest_coefficients = request.parameter_coefficients,
+		.adam_coefficients = request.adam_coefficients,
 		.rounding_step = request.rounding_step, .moment_reset = request.moment_reset,
 		.moment_reset_mask = request.moment_reset_mask,
 		.moment_reset_from = request.moment_reset_from};

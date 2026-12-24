@@ -60,7 +60,6 @@ struct Renderer::State {
 
     int device = -1;
     int P = 0;
-    int sh_stride = 0;   // DC and SH-rest plane stride: P in whole 32-row exponent blocks
     int degree = 0;
     float mult = 0;
     float depth_scale = 0;
@@ -136,18 +135,12 @@ Renderer::Renderer(const ModelFolder& model, const PlyGaussians& g, int device)
     check(cudaFuncGetAttributes(&expand, expandRGBA8), "load expandRGBA8");
 
     const size_t P = (size_t)r->P;
-    const size_t N = wholeExponentBlocks(P);
-    r->sh_stride = (int)N;
-    // FP32 DC planes [3, N] and SH rest as int8 values [47, N], with N padded to whole exponent blocks.
-    std::vector<float> dc(3 * N);
-    for (size_t p = 0; p < P; ++p)
-        for (int c = 0; c < 3; ++c) dc[c * N + p] = g.f_dc[p * 3 + c];
-    const std::vector<signed char> sh = quantizeShRestPlanes(g.f_rest.data(), P, N);
+    const std::vector<signed char> sh = quantizeShRest(g.f_rest.data(), P);
     r->xyz = upload(g.xyz.data(), 3 * P, "upload xyz");
     r->opacity = upload(g.opacity.data(), P, "upload opacity");
     r->scale = upload(g.scale.data(), 3 * P, "upload scale");
     r->rot = upload(g.rotation.data(), 4 * P, "upload rotation");
-    r->dc = upload(dc.data(), dc.size(), "upload dc");
+    r->dc = upload(g.f_dc.data(), 3 * P, "upload dc");
     r->sh = upload(sh.data(), sh.size(), "upload f_rest values");
     r->background = upload(model.background.data(), 3, "upload background");
     check(cudaMalloc(&r->cam_device, Renderer::State::kCamFloats * sizeof(float)), "camera buffer");
@@ -182,7 +175,7 @@ int draw(Renderer::State* r, unsigned char* rgba, size_t pitch, int W, int H, fl
     const Rasterizer::Cameras cams{
         1, r->cam_device, r->cam_device + Renderer::State::kViewFloats, &tan_fovx, &tan_fovy, {}, r->depth_scale};
     const Rasterizer::GaussianInputs scene{
-        r->P, r->degree, r->sh_stride, r->xyz, r->dc, r->sh, r->opacity,
+        r->P, r->degree, r->xyz, r->dc, r->sh, r->opacity,
         r->display_scale == 1 ? r->scale : reinterpret_cast<float*>(r->scaled.ptr), r->rot, r->mult};
     const Rasterizer::ImageSettings image{W, H, r->background};
     void* const rgb = r->rgb.grow(3 * (size_t)W * H);

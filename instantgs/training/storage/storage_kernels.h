@@ -12,7 +12,6 @@ template <typename Integer>
 constexpr Integer bboxFaceCells(Integer grid) { return kBoxFaces * grid * grid; }
 constexpr int kMaxFields = 32;
 constexpr int kZeroTensorThreads = 256;
-constexpr int kZeroGaussianRangeThreads = 256;
 constexpr int kGatherGaussiansThreads = 256;
 constexpr int kGatherAdamThreads = 256;
 constexpr int kGatherAdamWarps = kGatherAdamThreads / kExponentBlockGaussians;
@@ -42,29 +41,15 @@ __host__ __device__ __forceinline__ long long zeroWindows16(const uintptr_t begi
 {
 	return (long long)zeroWindowCount((uintptr_t)elements * 4u, begin & 15u);
 }
-struct ZeroGaussianRangeField
-{
-	unsigned char* dst;
-	unsigned int block_begin;
-	unsigned int total;
-	unsigned int gaussian_capacity;
-	unsigned int element_bytes;
-	Divisor range_windows;
-};
-using ZeroGaussianRangePlan = FieldPlan<ZeroGaussianRangeField, kMaxFields>;
 struct IndexedGaussianField
 {
 	const unsigned char* src;
 	unsigned char* dst;
 	unsigned int block_begin;
 	unsigned int total;
-	unsigned int src_gaussians;
-	unsigned int dst_gaussians;
-	unsigned int outer;
 	unsigned int element_bytes;
 	unsigned int chunk;
 	Divisor chunks_per_gaussian;
-	int gaussian_dim;
 };
 struct ShRestSourceMap
 {
@@ -76,7 +61,7 @@ struct ShRestSourceMap
 struct MomentResetField : IndexedGaussianField
 {
 	GatherMode mode;
-	unsigned int sh_rest_coefficients;
+	unsigned int coefficients;
 };
 using MomentResetPlan = FieldPlan<MomentResetField, kMaxFields>;
 struct ShAdamMomentResetPlan : MomentResetPlan
@@ -103,11 +88,8 @@ struct CopyStorageRangeField
 {
 	const unsigned char* src;
 	unsigned char* dst;
-	unsigned long long src_plane_bytes;
-	unsigned long long dst_plane_bytes;
 	unsigned long long copy_bytes;
 	unsigned int total;
-	Divisor plane_elements;
 	unsigned int chunk;
 };
 constexpr int kProbeCompactMaxFields = 8;
@@ -123,8 +105,6 @@ struct CompactProbeTensorsField
 using CompactProbeTensorsPlan = FieldPlan<CompactProbeTensorsField, kProbeCompactMaxFields>;
 
 void zeroTensors(const ZeroPlan& plan, unsigned int blocks, cudaStream_t stream);
-void zeroGaussianRange(const ZeroGaussianRangePlan& plan,
-	unsigned int append_begin, unsigned int append_count, unsigned int blocks, cudaStream_t stream);
 void encodeMomentResetIndices(const long long* indices, const bool* moment_reset_mask, unsigned int moment_reset_from,
 	unsigned int m,
 	long long* out, cudaStream_t stream);
@@ -137,7 +117,7 @@ void gatherGaussianAdamStates(const AdamGatherPlan& plan, const long long* indic
 void copyStorageRange(const CopyStorageRangeField& field, unsigned int blocks, cudaStream_t stream);
 void compactProbeTensors(const CompactProbeTensorsPlan& plan, int* slot, unsigned int n, unsigned int tail_slots,
 	unsigned int gather_blocks, unsigned int blocks, cudaStream_t stream);
-void updateOpacityAndZeroMoments(bool ceiling, const ZeroGaussianRangePlan& plan, unsigned int value_blocks,
+void updateOpacityAndZeroMoments(bool ceiling, const ZeroPlan& plan, unsigned int value_blocks,
 	float* opacity, float value, unsigned int n, int* slot, unsigned int blocks, cudaStream_t stream);
 void assignProbeSlots(int* slot, int slot_base, unsigned int k, cudaStream_t stream);
 void createFromPcd(const float* colors, const float* dist2, unsigned int n, unsigned int gaussian_count,
@@ -152,14 +132,13 @@ struct BboxFaceGaussians
 	float* scaling;
 	float* rotation;
 	float* opacity;
-	long long stride, start, end, exponent_start;
+	long long start, end, exponent_start;
 };
 void appendBboxFaces(const BboxFaceGaussians& gaussians, float3 low, float3 high, int grid, float opacity,
 	cudaStream_t stream);
 void loadEventKernels(const DensityEventKinds& events);
 
-void readFeatures(const int8_t* sh_rest, int64_t stride, const float* dc, int64_t dc_stride, int64_t gaussians,
-				  float* out, cudaStream_t stream);
+void readFeatures(const int8_t* sh_rest, const float* dc, int64_t gaussians, float* out, cudaStream_t stream);
 void readCovariance(const float* scales, const float* rotation, float modifier, int64_t gaussians,
 					float* out, cudaStream_t stream);
 }

@@ -224,7 +224,7 @@ CudaRasterizer::Rasterizer::GaussianInputs gaussianInputs(int points, int degree
 	const at::Tensor& dc, const at::Tensor& sh_rest, const at::Tensor& opacity,
 	const at::Tensor& scales, const at::Tensor& rotations, float compact_box_mult)
 {
-	return {points, degree, (int)dc.stride(2), means3D.data_ptr<STORAGE::Parameter>(),
+	return {points, degree, means3D.data_ptr<STORAGE::Parameter>(),
 		dc.data_ptr<STORAGE::Parameter>(),
 		shRestPtr(sh_rest), opacity.data_ptr<STORAGE::Parameter>(), scales.data_ptr<STORAGE::Parameter>(),
 		rotations.data_ptr<STORAGE::Parameter>(), compact_box_mult};

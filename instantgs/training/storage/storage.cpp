@@ -15,25 +15,17 @@ namespace instantgs {
 
 using namespace STORAGE;
 
-at::Tensor parameterView(const at::Tensor& tensor, ParameterLayout layout, int64_t gaussian_count)
-{
-  if (layout == ParameterLayout::ShDc)
-    return tensor.slice(1, 0, gaussian_count).t().unsqueeze(1);
-  return tensor.slice(layout == ParameterLayout::ShRest ? 1 : 0, 0, gaussian_count);
-}
-
 constexpr struct ParameterTensor {
   StorageTensor slot, moments;
-  ParameterLayout layout;
   at::Tensor GaussianParameters::*field;
   ADAM::Group adam_group;
 } kParameterTensors[] = {
-    {kXyz, kXyzMoments, ParameterLayout::RowMajor, &GaussianParameters::xyz, ADAM::kXyz},
-    {kDc, kShRest, ParameterLayout::ShDc, &GaussianParameters::dc, ADAM::kDc},
-    {kRest, kShRest, ParameterLayout::ShRest, &GaussianParameters::sh_rest, ADAM::kGroups},
-    {kOpacity, kOpacityMoments, ParameterLayout::RowMajor, &GaussianParameters::opacity, ADAM::kOpacity},
-    {kScale, kScaleMoments, ParameterLayout::RowMajor, &GaussianParameters::scaling, ADAM::kScale},
-    {kRotation, kRotationMoments, ParameterLayout::RowMajor, &GaussianParameters::rotation, ADAM::kRotation},
+    {kXyz, kXyzMoments, &GaussianParameters::xyz, ADAM::kXyz},
+    {kDc, kShRest, &GaussianParameters::dc, ADAM::kDc},
+    {kRest, kShRest, &GaussianParameters::sh_rest, ADAM::kGroups},
+    {kOpacity, kOpacityMoments, &GaussianParameters::opacity, ADAM::kOpacity},
+    {kScale, kScaleMoments, &GaussianParameters::scaling, ADAM::kScale},
+    {kRotation, kRotationMoments, &GaussianParameters::rotation, ADAM::kRotation},
 };
 
 constexpr struct MomentTensor {
@@ -49,11 +41,6 @@ constexpr struct MomentTensor {
 
 constexpr StorageTensor kStatisticTensors[] = {kDensity, kFreqStats, kProbeCount, kProbeLossgrad, kProbeSlot};
 
-bool appearanceStorage(StorageTensor slot)
-{
-  return slot == kDc || slot == kRest;
-}
-
 int64_t storageCapacity(int64_t gaussian_count)
 {
   return (gaussian_count + 127) & ~int64_t{127};
@@ -64,59 +51,47 @@ int64_t exponentBytes(int64_t gaussian_count)
   return ADAM::main_groups::recordOffset(wholeExponentBlocks(gaussian_count));
 }
 
-at::Tensor adamView(const at::Tensor& tensor, StorageTensor slot, bool exponent, int64_t gaussian_count)
+int64_t storageRows(StorageTensor slot, int64_t gaussian_count)
 {
-  if (slot == kDc)
-    return exponent ? tensor.select(0, 0).slice(0, 0, gaussian_count)
-        : tensor.slice(0, 0, 1).slice(1, 0, gaussian_count).t();
-  if (slot == kRest)
-    return (exponent ? tensor : tensor.slice(0, 1)).slice(1, 0, gaussian_count);
-  return tensor.slice(0, 0, exponent ? exponentBytes(gaussian_count) : gaussian_count);
+  const bool main_exponents = slot == kXyzExponents || slot == kOpacityExponents || slot == kScaleExponents ||
+      slot == kRotationExponents;
+  return main_exponents ? exponentBytes(gaussian_count) : gaussian_count;
 }
 
 void bindStorageViews(const StorageTensors& tensors, const std::vector<StorageView>& bindings, int64_t live,
-    int64_t probe_slots_used, bool new_capacity = false)
+    int64_t probe_slots_used)
 {
-  for (const auto& [view, slot, group, dim, adam_state, exponent] : bindings) {
+  for (const auto& [view, slot] : bindings) {
     const auto& tensor = tensors[slot];
-    if (new_capacity) {
-      const auto empty = adam_state ? adamView(tensor, group, exponent, 0)
-          : slot < kDensity ? parameterView(tensor, kParameterTensors[group].layout, 0) : tensor.slice(0, 0, 0);
-      view.set_(empty);
-    }
-    const auto gaussian_count = probeSlotIndexed(slot) ? std::max(live, probe_slots_used) :
-        exponent && !appearanceStorage(group) ? exponentBytes(live) : live;
-    auto size = view.sizes().vec();
-    size[dim] = gaussian_count;
-    view.set_(tensor.storage(), view.storage_offset(), size, view.strides());
+    auto size = tensor.sizes().vec();
+    size[0] = storageRows(slot, probeSlotIndexed(slot) ? std::max(live, probe_slots_used) : live);
+    view.set_(tensor.storage(), tensor.storage_offset(), size, tensor.strides());
   }
 }
 
 struct StorageCopy {
   StorageTensor slot;
-  int64_t dim, gaussian_count, bytes;
-  bool zero_tail, packed_sh;
+  int64_t rows, bytes;
+  bool zero_tail;
 };
 
 std::vector<StorageCopy> planStorageGrowth(const StorageTensors& tensors, int64_t gaussian_count,
     int64_t probe_slots_used)
 {
   std::vector<StorageCopy> plan;
-  const auto add = [&](StorageTensor slot, int64_t dim, int64_t copied_gaussians, bool zero_tail,
-      bool packed_sh = false) {
-    plan.push_back({slot, dim, copied_gaussians, static_cast<int64_t>(tensors[slot].nbytes()), zero_tail, packed_sh});
+  const auto add = [&](StorageTensor slot, int64_t gaussians, bool statistic = false) {
+    plan.push_back({slot, storageRows(slot, gaussians), static_cast<int64_t>(tensors[slot].nbytes()),
+        statistic || shRecords(slot)});
   };
-  for (const auto& [slot, moments, layout, field, adam_group] : kParameterTensors) {
-    const int64_t dim = appearanceStorage(slot);
-    add(slot, dim, slot == kRest ? wholeExponentBlocks(gaussian_count) : gaussian_count, dim == 1, slot == kRest);
-  }
+  const auto whole_blocks = wholeExponentBlocks(gaussian_count);
+  for (const auto& [slot, moments, field, adam_group] : kParameterTensors)
+    add(slot, whole_blocks);
   for (const auto slot : kStatisticTensors)
     if (tensors[slot].defined())
-      add(slot, 0, probeSlotIndexed(slot) ? probe_slots_used : gaussian_count, true);
+      add(slot, probeSlotIndexed(slot) ? probe_slots_used : gaussian_count, true);
   for (const auto& [moments, exponents, group] : kMomentTensors) {
-    const bool sh = group == MomentGroup::Sh;
-    add(moments, sh, gaussian_count, sh);
-    add(exponents, sh, sh ? wholeExponentBlocks(gaussian_count) : exponentBytes(gaussian_count), sh);
+    add(moments, whole_blocks);
+    add(exponents, whole_blocks);
   }
   std::stable_sort(plan.begin(), plan.end(),
       [](const StorageCopy& a, const StorageCopy& b) { return a.bytes > b.bytes; });
@@ -132,8 +107,8 @@ struct TrainingStorageLayout {
   TrainingStorageLayout(int64_t capacity, bool probes, RetainedStatistics statistics)
   {
     tensors[kXyz] = {{capacity, 3}, kParamDtype};
-    tensors[kDc] = {{3, capacity}, kParamDtype};
-    tensors[kRest] = {{kShRestRows, capacity}, kShRestValueDtype};
+    tensors[kDc] = {{capacity, 1, 3}, kParamDtype};
+    tensors[kRest] = {{capacity, kShRestRows}, kShRestValueDtype};
     tensors[kOpacity] = {{capacity, 1}, kParamDtype};
     tensors[kScale] = {{capacity, 3}, kParamDtype};
     tensors[kRotation] = {{capacity, 4}, kParamDtype};
@@ -146,19 +121,19 @@ struct TrainingStorageLayout {
       tensors[kProbeLossgrad] = {{capacity, kProbeCells}, at::kFloat};
       tensors[kProbeSlot] = {{capacity}, at::kInt};
     }
-    const auto scratch = [&](StorageTensor slot, int64_t dim, StorageTensor state_tensor = kStorageTensorCount) {
+    const auto scratch = [&](StorageTensor slot, StorageTensor state_tensor = kStorageTensorCount) {
       const auto& [shape, dtype] = tensors[slot];
-      auto key = scratchKey(shape, dtype, dim, state_tensor);
+      auto key = scratchKey(shape, dtype, state_tensor);
       if (std::none_of(scratches.begin(), scratches.end(), [&](const auto& entry) { return entry.first == key; }))
         scratches.emplace_back(std::move(key), slot);
     };
-    for (const auto& [slot, moments, layout, field, adam_group] : kParameterTensors) {
-      scratch(slot, appearanceStorage(slot));
+    for (const auto& [slot, moments, field, adam_group] : kParameterTensors) {
+      scratch(slot);
       if (slot == kRest)
         continue;
       if (slot == kDc) {
-        tensors[kShRest] = {{ADAM::sh_rest::kStatePlanes, capacity}, kAdamRgbDtype};
-        tensors[kShExponents] = {{ADAM::sh_rest::kExponentPlanes, capacity}, kAdamExponentDtype};
+        tensors[kShRest] = {{capacity, ADAM::sh_rest::kStateRows}, kAdamRgbDtype};
+        tensors[kShExponents] = {{capacity, ADAM::sh_rest::kExponentRows}, kAdamExponentDtype};
       } else {
         tensors[moments] = {tensors[slot].first, kAdamElementDtype};
         tensors[moments + 1] = {{exponentBytes(capacity)}, kAdamExponentDtype};
@@ -166,11 +141,10 @@ struct TrainingStorageLayout {
     }
     for (const auto slot : kStatisticTensors)
       if (!tensors[slot].first.empty() && !probeSlotIndexed(slot))
-        scratch(slot, 0);
+        scratch(slot);
     for (const auto& [moments, exponents, group] : kMomentTensors) {
-      const bool sh = group == MomentGroup::Sh;
-      scratch(moments, sh, sh ? kStorageTensorCount : moments);
-      scratch(exponents, sh, sh ? kStorageTensorCount : exponents);
+      scratch(moments, moments);
+      scratch(exponents, exponents);
     }
   }
 };
@@ -182,18 +156,18 @@ const GatherGroups& TrainingStorage::gather(RetainedStatistics retain)
   if (!inserted)
     return cached->second;
   std::map<ScratchKey, size_t> indices;
-  const auto add = [&](StorageTensor slot, int64_t dim, std::variant<GatherMode, GatherAdamField> field,
+  const auto add = [&](StorageTensor slot, std::variant<GatherMode, GatherAdamField> field,
                        StorageTensor state_tensor = kStorageTensorCount) {
-    auto key = scratchKey(tensors[slot], dim, state_tensor);
+    auto key = scratchKey(tensors[slot], state_tensor);
     const auto [index, inserted] = indices.try_emplace(key, groups.size());
     if (inserted)
       groups.push_back({std::move(key), {}});
     auto& tensors_of_group = groups[index->second].tensors;
-    tensors_of_group.push_back({slot, dim, std::move(field)});
+    tensors_of_group.push_back({slot, std::move(field)});
     waves = std::max(waves, tensors_of_group.size());
   };
-  for (const auto& [slot, moments, layout, field, adam_group] : kParameterTensors)
-    add(slot, appearanceStorage(slot), slot == kRest ? GatherMode::ShRest : GatherMode::Copy);
+  for (const auto& [slot, moments, field, adam_group] : kParameterTensors)
+    add(slot, slot == kRest ? GatherMode::ShRest : GatherMode::Copy);
   for (const auto slot : kStatisticTensors) {
     if (!(slot == kDensity ? retain.densification : retain.structure) || !tensors[slot].defined() ||
         probeSlotIndexed(slot))
@@ -201,12 +175,11 @@ const GatherGroups& TrainingStorage::gather(RetainedStatistics retain)
     const auto mode = slot == kFreqStats ? GatherMode::ZeroResetGaussians
                       : slot == kDensity ? GatherMode::ResetGradientWindow
                                          : GatherMode::Copy;
-    add(slot, 0, mode);
+    add(slot, mode);
   }
   for (const auto& [moments, exponents, group] : kMomentTensors) {
-    const bool sh = group == MomentGroup::Sh;
-    add(moments, sh, GatherAdamField{group, true}, sh ? kStorageTensorCount : moments);
-    add(exponents, sh, GatherAdamField{group, false}, sh ? kStorageTensorCount : exponents);
+    add(moments, GatherAdamField{group, true}, moments);
+    add(exponents, GatherAdamField{group, false}, exponents);
   }
   return cached->second;
 }
@@ -221,18 +194,15 @@ int64_t growStorage(TrainingStorage& storage, int64_t old_capacity, int64_t need
   for (const auto& binding : storage.bindings)
     binding.view.set_();
   storage.adam.invalidateGaussians();
-  for (const auto& [slot, dim, copied_gaussians, bytes, zero_tail, packed_sh] : plan) {
+  for (const auto& [slot, rows, bytes, zero_tail] : plan) {
     const auto source = storage.tensors[slot];
     auto shape = source.sizes().vec();
-    shape[dim] = shape[dim] * new_capacity / old_capacity;
+    shape[0] = shape[0] * new_capacity / old_capacity;
     const auto destination = at::empty(shape, source.options());
     storage.tensors[slot] = destination;
-    if (packed_sh)
-      CopyShRestBlocksCUDA(source, destination, copied_gaussians);
-    else
-      CopyStorageRangeCUDA(source, destination, dim, copied_gaussians, zero_tail);
+    CopyStorageRangeCUDA(source, destination, rows, zero_tail);
   }
-  bindStorageViews(storage.tensors, storage.bindings, gaussian_count, probe_slots_used, true);
+  bindStorageViews(storage.tensors, storage.bindings, gaussian_count, probe_slots_used);
   return new_capacity;
 }
 
@@ -249,22 +219,16 @@ TrainingGaussians trainingGaussians(TrainingStorage& storage)
 
 void releaseParameterScratch(TrainingStorage& storage)
 {
-  for (const auto& [slot, moments, layout, field, adam_group] : kParameterTensors)
-    storage.scratch.erase(scratchKey(storage.tensors[slot], appearanceStorage(slot)));
+  for (const auto& [slot, moments, field, adam_group] : kParameterTensors)
+    storage.scratch.erase(scratchKey(storage.tensors[slot]));
 }
 
-std::pair<std::vector<at::Tensor>,
-    std::vector<int64_t>> momentTensors(const StorageTensors& tensors, int64_t coefficients)
+std::vector<at::Tensor> momentTensors(const StorageTensors& tensors, int64_t gaussian_count)
 {
-  std::vector<at::Tensor> moment_views;
-  std::vector<int64_t> dims;
-  for (const auto& [moments, exponents, group] : kMomentTensors) {
-    const bool sh = group == MomentGroup::Sh;
-    moment_views.push_back(sh ? tensors[moments].slice(0, 0, ADAM::sh_rest::statePlanes(coefficients))
-        : tensors[moments]);
-    dims.push_back(sh ? 1 : 0);
-  }
-  return {std::move(moment_views), std::move(dims)};
+  std::vector<at::Tensor> views;
+  for (const auto& [moments, exponents, group] : kMomentTensors)
+    views.push_back(tensors[moments].slice(0, 0, wholeExponentBlocks(gaussian_count)));
+  return views;
 }
 
 GatherRequest historyGatherRequest(TrainingStorage& storage, RetainedStatistics retain, int64_t coefficients,
@@ -325,7 +289,7 @@ Bounds initialBounds(const at::Tensor& xyz_storage, int64_t gaussian_count, cons
   return std::make_pair(std::move(minimum), std::move(maximum));
 }
 
-void appendBoxGaussians(TrainingStorage& storage, int64_t coefficients, const at::Tensor& points, bool probes)
+void appendBoxGaussians(TrainingStorage& storage, const at::Tensor& points, bool probes)
 {
   constexpr int64_t kBoxGrid = 16;
   constexpr double kBoxOpacity = 0.05;
@@ -341,19 +305,17 @@ void appendBoxGaussians(TrainingStorage& storage, int64_t coefficients, const at
   AppendBboxFacesCUDA(tensors[kXyz], tensors[kDc], tensors[kRest], tensors[kScale], tensors[kRotation],
       tensors[kOpacity],
                            gaussian_count, low, high, kBoxGrid, kBoxOpacity);
-  std::vector<at::Tensor> statistics;
+  auto cleared = momentTensors(tensors, live);
   for (const auto slot : {kFreqStats, kDensity})
     if (tensors[slot].defined())
-      statistics.push_back(tensors[slot]);
-  ZeroGaussianRangeCUDA(statistics, std::vector<int64_t>(statistics.size(), 0), gaussian_count, live);
+      cleared.push_back(tensors[slot].slice(0, gaussian_count, live));
+  ZeroTensorsCUDA(cleared);
   if (probes) {
     auto slots = storage.tensors[kProbeSlot].slice(0, gaussian_count, live);
     AssignProbeSlotsCUDA(slots, probe_slots_used);
     probe_slots_used += added;
   }
   rebindGaussians(storage, live, probe_slots_used);
-  const auto [moments, dims] = momentTensors(storage.tensors, coefficients);
-  ZeroGaussianRangeCUDA(moments, dims, gaussian_count, live);
   gaussian_count = live;
 }
 
@@ -362,7 +324,7 @@ void addInitialGaussians(TrainingStorage& storage, int degree, bool sample_bbox_
   at::NoGradGuard no_grad;
   const auto coefficients = shRestCoefficients(degree);
   if (sample_bbox_faces)
-    appendBoxGaussians(storage, coefficients, points, storage.probes);
+    appendBoxGaussians(storage, points, storage.probes);
   const RetainedStatistics statistics{.structure = storage.tensors[kFreqStats].defined(),
                                       .densification = storage.tensors[kDensity].defined()};
   GatherInitialGaussiansCUDA(storage.gaussian_count, storage,
@@ -398,16 +360,16 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     const auto options = xyz.options().dtype(dtype);
     return zero ? at::zeros(shape, options) : at::empty(shape, options);
   };
-  for (const auto& [slot, moments, layout, field, adam_group] : kParameterTensors) {
+  for (const auto& [slot, moments, field, adam_group] : kParameterTensors) {
     const auto& parameter = model.*field;
     const auto& tensor = tensors[slot] = allocate(slot, slot != kRest);
-    const auto view = parameterView(tensor, layout, gaussian_count);
+    const auto view = tensor.slice(0, 0, gaussian_count);
     if (slot == kRest)
-      CopyShRestBlocksCUDA(parameter, tensor, wholeExponentBlocks(gaussian_count));
+      CopyStorageRangeCUDA(parameter, tensor, wholeExponentBlocks(gaussian_count), true);
     else
       view.copy_(parameter);
     parameter.set_(view);
-    storage.bindings.push_back({parameter, slot, slot, slot == kRest, false, false});
+    storage.bindings.push_back({parameter, slot});
   }
 
   const std::array statistic_views{&raster.statistics.densification_statistics, &raster.statistics.freq_stats,
@@ -421,7 +383,7 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     zero_tensors.push_back(tensors[slot]);
     auto& view = *statistic_views[slot - kDensity];
     view = tensors[slot].slice(0, 0, gaussian_count).detach();
-    statistics_bindings.push_back({view, slot, slot, 0, false, false});
+    statistics_bindings.push_back({view, slot});
   }
   ZeroTensorsCUDA(zero_tensors);
   if (probes) {
@@ -429,7 +391,7 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     auto live = slots.slice(0, 0, gaussian_count);
     at::arange_out(live, gaussian_count);
     auto& view = raster.statistics.probe_slot = live.detach();
-    statistics_bindings.push_back({view, kProbeSlot, kProbeSlot, 0, false, false});
+    statistics_bindings.push_back({view, kProbeSlot});
   }
   storage.empty_indices = at::empty({0}, xyz.options().dtype(at::kLong));
 
@@ -438,7 +400,7 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     tensors[moment.exponents] = allocate(moment.exponents, true);
   }
   for (const auto& [key, slot] : layout.scratches)
-    storage.scratch.emplace(key, allocate(slot, key.dim == 1));
+    storage.scratch.emplace(key, allocate(slot, shRecords(slot)));
 
   auto& main = raster.adam;
   auto& adam = storage.adam;
@@ -451,13 +413,13 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     const auto& parameter = kParameterTensors[slot];
     const auto group = parameter.adam_group;
     const auto& tensor = model.*parameter.field;
-    const auto bind = [&](StorageTensor storage_tensor, bool exponent) {
-      auto view = adamView(tensors[storage_tensor], slot, exponent, gaussian_count).detach();
-      storage.bindings.push_back({view, storage_tensor, slot, slot == kRest, true, exponent});
+    const auto bind = [&](StorageTensor state) {
+      auto view = tensors[state].slice(0, 0, storageRows(state, gaussian_count)).detach();
+      storage.bindings.push_back({view, state});
       return view;
     };
-    auto moments = bind(parameter.moments, false);
-    auto exponents = bind(static_cast<StorageTensor>(parameter.moments + 1), true);
+    auto moments = bind(parameter.moments);
+    auto exponents = bind(static_cast<StorageTensor>(parameter.moments + 1));
     if (slot == kRest) {
       raster.sh = {tensor, moments, exponents};
       continue;

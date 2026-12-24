@@ -120,13 +120,6 @@ struct OptimizerPruneKey
 
 #include "training/densification/prune_select.cuh"
 
-__device__ __forceinline__ void copyGaussianDc(float* __restrict__ dc, const int dc_planes,
-	const long long dc_stride, const int src, const int dst)
-{
-	for (int c = 0; c < dc_planes; ++c)
-		dc[(size_t)c * dc_stride + dst] = dc[(size_t)c * dc_stride + src];
-}
-
 __global__ void __launch_bounds__(kDensityThreads) planSplitGridCUDA(const __grid_constant__ PlanSplitGridArgs a)
 {
 	const int i = (int)cg::this_grid().thread_rank();
@@ -270,11 +263,7 @@ __global__ void __launch_bounds__(kDensityThreads) densifyAndCloneCUDA(const __g
 		for (int f = 0; f < a.plan.count; ++f)
 		{
 			const CloneAppendField fd = a.plan.fields[f];
-			for (long long pl = 0; pl < fd.planes; ++pl)
-			{
-				unsigned char* const plane = fd.base + pl * fd.plane_bytes;
-				memcpy(plane + dst * fd.element_bytes, plane + src * fd.element_bytes, (size_t)fd.element_bytes);
-			}
+			memcpy(fd.base + dst * fd.element_bytes, fd.base + src * fd.element_bytes, (size_t)fd.element_bytes);
 		}
 		if (a.slot != nullptr) a.slot[dst] = (int)(a.probe_used + j);
 	}
@@ -389,7 +378,7 @@ __device__ __forceinline__ void writeAnalyticSplitChild(
 	xyz_storage[dst * 3 + 2] = new_xyz.z;
 	if (a.probe_slot != nullptr) a.probe_slot[dst] = slot_base + j;
 	storeRotation(a.rotation_storage, dst, q);
-	copyGaussianDc(a.dc_storage, a.dc_planes, a.dc_stride, pidx, dst);
+	a.dc_storage[dst] = a.dc_storage[pidx];
 	const float new_opacity = childOpacityLogit(a.opacity_storage[pidx], a.structure_child_opacity_scale);
 	a.opacity_storage[dst] = new_opacity;
 }
@@ -499,7 +488,7 @@ __global__ void __launch_bounds__(kLongAxisSplitThreads) longAxisSplitCUDA(const
 		a.opacity_raw[dst] = new_opacity;
 	}
 	storeRotation(a.rotation_raw, child_gaussian, parent_rotation);
-	copyGaussianDc(a.dc, a.dc_planes, a.dc_stride, pidx, child_gaussian);
+	a.dc[child_gaussian] = a.dc[pidx];
 }
 
 __device__ __forceinline__ bool shouldPruneByOpacityOrScale(
@@ -758,7 +747,7 @@ void longAxisSplit(const long long* parents_count, const long long capacity, con
 	const int n_old, const float densify_child_shrink, const float densify_child_opacity_scale,
 	const float densify_child_offset, float* xyz,
 	float* scaling_raw, float* rotation_raw, float* dc, float* opacity_raw,
-	const int dc_planes, const long long dc_stride, const DensifyProbeArgs& probes, int* slot,
+	const DensifyProbeArgs& probes, int* slot,
 	const long long probe_used, const cudaStream_t stream)
 {
 	const unsigned int split_blocks = (unsigned int)blocksFor(n_old, kLongAxisSplitThreads);
@@ -778,8 +767,8 @@ void longAxisSplit(const long long* parents_count, const long long capacity, con
 	launch_graph::launchKernel(stream, longAxisSplitCUDA, split_blocks + probe_blocks, kLongAxisSplitThreads, 0,
 		LongAxisSplitArgs{parents_count, capacity, split_indices, n_old,
 		log_long_axis_scale, log_other_axis_scale, densify_child_opacity_scale, densify_child_offset, xyz, scaling_raw,
-		(vec4*)rotation_raw, dc,
-		opacity_raw, dc_planes, dc_stride, split_blocks, probes, divisor((uint32_t)probe_windows), slot, probe_used});
+		(vec4*)rotation_raw, (float3*)dc,
+		opacity_raw, split_blocks, probes, divisor((uint32_t)probe_windows), slot, probe_used});
 }
 
 

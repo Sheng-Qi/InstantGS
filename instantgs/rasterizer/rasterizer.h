@@ -113,7 +113,7 @@ namespace CudaRasterizer
 
 		struct GaussianInputs
 		{
-			int P, D, sh_stride;
+			int P, D;
 			const float* means3D;
 			const float* dc;
 			const signed char* sh_rest;

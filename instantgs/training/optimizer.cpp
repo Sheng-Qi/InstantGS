@@ -87,9 +87,8 @@ AdamStep adamStepConfig(const AdamRegistration& reg, const MainAdamBindArgs& bin
 	config.xyz_moments = static_cast<std::make_unsigned_t<STORAGE::AdamElementWord>*>(reg.moments[ADAM::kXyz]);
 	config.xyz_exponents = static_cast<signed char*>(reg.exponents[ADAM::kXyz]);
 	config.dc_param = static_cast<float*>(reg.params[ADAM::kDc]);
-	config.dc_words = static_cast<unsigned int*>(reg.moments[ADAM::kDc]);
-	config.dc_exponents = static_cast<signed char*>(reg.exponents[ADAM::kDc]);
-	config.dc_stride = reg.dc_stride;
+	config.sh_state = static_cast<unsigned int*>(reg.moments[ADAM::kDc]);
+	config.sh_exponents = static_cast<signed char*>(reg.exponents[ADAM::kDc]);
 	config.opacity_param = static_cast<float*>(reg.params[ADAM::kOpacity]);
 	config.opacity_moments = static_cast<std::make_unsigned_t<STORAGE::AdamElementWord>*>(reg.moments[ADAM::kOpacity]);
 	config.opacity_exponents = static_cast<signed char*>(reg.exponents[ADAM::kOpacity]);
@@ -169,7 +168,6 @@ void Optimizer::registerGaussians(const instantgs::MainAdamTensors& model, int64
 		reg.moments[group] = moments[group].data_ptr();
 		reg.exponents[group] = exponents[group].data_ptr();
 	}
-	reg.dc_stride = params[ADAM::kDc].stride(2);
 	reg.steps = &steps;
 	reg.owners = {params, moments, exponents};
 	registration = std::move(reg);
@@ -254,7 +252,6 @@ void Optimizer::registerSh(const instantgs::ShAdamTensors& model, int64_t gaussi
 	sh.param = static_cast<signed char*>(param.data_ptr());
 	sh.state = static_cast<unsigned int*>(moments.data_ptr());
 	sh.exponents = static_cast<signed char*>(exponents.data_ptr());
-	sh.gaussian_stride = param.stride(0);
 	sh.gaussian_count = static_cast<int>(gaussian_count);
 	sh.beta1 = static_cast<float>(steps.beta1);
 	sh.beta2 = static_cast<float>(steps.beta2);

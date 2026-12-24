@@ -38,13 +38,13 @@ __device__ __forceinline__ vec3 colorGradient(
 }
 
 __device__ void computeColorFromSHPositionGradient(int idx, int deg, const vec3 pos,
-	vec3 campos, const signed char* sh_rest, const vec3 dL_dRGB, int sh_stride, vec3& direction_out,
+	vec3 campos, const signed char* sh_rest, const vec3 dL_dRGB, vec3& direction_out,
 	vec3& dL_dmean_accum)
 {
 	float inv_dir_len;
 	const vec3 dir = viewDirection(pos - campos, inv_dir_len);
 
-	ShRestReader sh(sh_rest, (long long)sh_stride, idx);
+	ShRestReader sh(sh_rest, idx);
 
 	direction_out = dir;
 
@@ -325,7 +325,7 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 	const float3 mean, const CovarianceBackwardResult& covariance, const int degree,
 	const signed char* __restrict__ sh_rest, const uint32_t* __restrict__ clamped_bits,
 	const vec3* __restrict__ campos, const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color,
-	const float* __restrict__ dL_dopacity, const int sh_stride, const CameraImageIndicesFor<B>& image_indices,
+	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B>& image_indices,
 	const ShAdamState& sh_adam, const AdamStep& step)
 {
 	extern __shared__ float sh_batch_view_stage[];
@@ -358,7 +358,7 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 			prefetchL2(line);
 	}
 	if (degree > 0 && warp_visible)
-		shAdamPrefetchWarpPlanes(sh_adam, idx - (int)(threadIdx.x & 31), degree);
+		shAdamPrefetchWarpValues(sh_adam, idx - (int)(threadIdx.x & 31), degree);
 	if (warp_update_color)
 		mainAdamPrefetchWarpGaussians(step, idx - (int)(threadIdx.x & 31));
 
@@ -375,7 +375,7 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 				B * visibilityWords(P), idx);
 		if (degree > 0)
 			computeColorFromSHPositionGradient(idx, degree, pos, campos[image_indices.index[v]], sh_rest,
-				gradient_v, sh_stride, direction_v, xyz_accum);
+				gradient_v, direction_v, xyz_accum);
 		if (v < kRegisterViews)
 		{
 			direction[v] = direction_v;
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	const float* __restrict__ viewmatrix, const signed char* __restrict__ sh_rest,
 	const uint32_t* __restrict__ clamped_bits, const vec3* __restrict__ campos,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
-	const float* __restrict__ dL_dopacity, const int sh_stride, const CameraImageIndicesFor<B> image_indices,
+	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B> image_indices,
 	const __grid_constant__ ShAdamState sh_adam, const __grid_constant__ AdamStep step)
 {
 	if (pair_overflow::overflowed())
@@ -460,7 +460,7 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	const auto covariance = computeCov2DAndStep<B>(idx, P, visible_views, means, scales,
 		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, image_indices, step, mean);
 	computeColorFromSHAndStep<B>(idx, P, visible_views, mean, covariance, degree, sh_rest, clamped_bits,
-		campos, dL_dmean2D_conic_color, dL_dopacity, sh_stride, image_indices, sh_adam, step);
+		campos, dL_dmean2D_conic_color, dL_dopacity, image_indices, sh_adam, step);
 }
 
 void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
@@ -479,7 +479,7 @@ void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 			dim3(kShBatchThreads), shBatchStageBytes(batch),
 			P, degree, means, visibility_filter_bits, scales, rotations,
 			intrinsics, viewmatrix, sh_rest, clamped_bits, campos, dL_dmean2D_conic_color, dL_dmean2D_abs,
-			dL_dopacity, (int)sh.gaussian_stride, CameraImageIndicesFor<batch>(image_indices), sh, step);
+			dL_dopacity, CameraImageIndicesFor<batch>(image_indices), sh, step);
 	});
 }
 

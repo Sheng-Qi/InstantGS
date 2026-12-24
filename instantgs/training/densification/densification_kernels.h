@@ -10,13 +10,10 @@ enum StructureEventCount : int {
 constexpr int kSplitParentThreads = 128;
 constexpr int kSplitParentLanes = 8;
 static_assert(32 % kSplitParentLanes == 0 && kSplitParentThreads % 32 == 0, "a parent group lies inside one warp");
-// Layout for clone appends: one contiguous record or one element per plane for each Gaussian.
 struct CloneAppendField
 {
 	unsigned char* base;
 	long long element_bytes;
-	long long planes;
-	long long plane_bytes;
 };
 constexpr int kCloneAppendMaxFields = 8;
 struct CloneAppendPlan
@@ -160,11 +157,9 @@ struct DensifyAndSplitArgs
 	float* xyz_storage;
 	float* scaling_storage;
 	vec4* rotation_storage;
-	float* dc_storage;
+	float3* dc_storage;
 	float* opacity_storage;
 	int* probe_slot;
-	int dc_planes;
-	long long dc_stride;
 	float structure_child_scale_power;
 	float structure_child_opacity_scale;
 };
@@ -182,10 +177,8 @@ struct LongAxisSplitArgs
 	float* xyz;
 	float* scaling_raw;
 	vec4* rotation_raw;
-	float* dc;
+	float3* dc;
 	float* opacity_raw;
-	int dc_planes;
-	long long dc_stride;
 	unsigned int split_blocks;
 	DensifyProbeArgs probes;
 	Divisor probe_windows;
@@ -242,7 +235,7 @@ void densifyAndClone(const DensifyAndCloneArgs& args, cudaStream_t stream);
 void densifyAndSplit(long long children, const DensifyAndSplitArgs& args, cudaStream_t stream);
 void longAxisSplit(const long long* parents_count, long long capacity, const long long* split_indices, int n_old,
 	float densify_child_shrink, float densify_child_opacity_scale, float densify_child_offset, float* xyz,
-	float* scaling_raw, float* rotation_raw, float* dc, float* opacity_raw, int dc_planes, long long dc_stride,
+	float* scaling_raw, float* rotation_raw, float* dc, float* opacity_raw,
 	const DensifyProbeArgs& probes, int* slot, long long probe_used, cudaStream_t stream);
 void pruneMask(const PruneMaskArgs<AllGaussians>& args, cudaStream_t stream);
 void markSurvivors(const PruneMaskArgs<DensifyGaussians>& args, cudaStream_t stream);

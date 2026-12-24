@@ -74,15 +74,13 @@ struct SplitParameterArgs
 	float* rotation;
 	float* opacity;
 	float* dc;
-	int dc_planes;
-	long long dc_stride;
 };
 
 SplitParameterArgs splitParameterArgs(const SplitParameters& parameters)
 {
 	return {parameters.xyz.data_ptr<STORAGE::Parameter>(), parameters.scaling.data_ptr<STORAGE::Parameter>(),
 		parameters.rotation.data_ptr<STORAGE::Parameter>(), parameters.opacity.data_ptr<STORAGE::Parameter>(),
-		parameters.dc.data_ptr<STORAGE::Parameter>(), (int)parameters.dc.size(0), (long long)parameters.dc.stride(0)};
+		parameters.dc.data_ptr<STORAGE::Parameter>()};
 }
 
 DensifyProbeArgs densifyProbeArgs(const std::vector<at::Tensor> &probe_tensors)
@@ -257,7 +255,7 @@ void MarkOptimizerPruneCUDA(const at::Tensor &opacity_raw, const at::Tensor &opa
 
 namespace
 {
-CloneAppendPlan cloneAppendPlanOf(const std::vector<at::Tensor> &tensors, const std::vector<int64_t> &gaussian_dims)
+CloneAppendPlan cloneAppendPlanOf(const std::vector<at::Tensor> &tensors)
 {
 	CloneAppendPlan plan{};
 	for (size_t i = 0; i < tensors.size(); ++i)
@@ -265,15 +263,7 @@ CloneAppendPlan cloneAppendPlanOf(const std::vector<at::Tensor> &tensors, const 
 		const auto &t = tensors[i];
 		auto &fd = plan.fields[plan.count++];
 		fd.base = static_cast<unsigned char*>(t.data_ptr());
-		if (gaussian_dims[i] == 0) {
-			fd.element_bytes = (long long)(t.numel() / t.size(0)) * (long long)t.element_size();
-			fd.planes = 1;
-			fd.plane_bytes = 0;
-		} else {
-			fd.element_bytes = (long long)t.element_size();
-			fd.planes = t.size(0);
-			fd.plane_bytes = (long long)t.stride(0) * (long long)t.element_size();
-		}
+		fd.element_bytes = (long long)(t.numel() / t.size(0)) * (long long)t.element_size();
 	}
 	return plan;
 }
@@ -347,15 +337,14 @@ struct StructureEventGather
 
 StructureEventGather emitStructureChildrenAndSelectSurvivors(
 	const StructureEventPlan &plan, const bool probes, const int64_t n64, const int64_t capacity, const int64_t probe_used,
-	const std::vector<at::Tensor> &tensors, const std::vector<int64_t> &gaussian_dims,
-	const SplitParameters &parameters,
+	const std::vector<at::Tensor> &tensors, const SplitParameters &parameters,
 	at::Tensor &probe_slot_tensor, const double structure_child_opacity_scale,
 	const double structure_child_scale_power,
 	const at::Tensor &prune_mask, const double prune_min_opacity, const double prune_max_scale,
 	const cudaStream_t stream)
 {
 	const int n = (int)n64;
-	const CloneAppendPlan append = cloneAppendPlanOf(tensors, gaussian_dims);
+	const CloneAppendPlan append = cloneAppendPlanOf(tensors);
 	const SplitParameterArgs parameter_args = splitParameterArgs(parameters);
 	const bool full_grid = !probes;
 	const bool has_prune_mask = prune_mask.numel() > 0;
@@ -376,9 +365,9 @@ StructureEventGather emitStructureChildrenAndSelectSurvivors(
 			int64Data(plan.starts), full_grid ? nullptr : (const unsigned int*)plan.keep_bits.data_ptr<int>(),
 			(long long*)child_parents.data_ptr<int64_t>(), parents_with_children, parameter_args.xyz,
 			parameter_args.scaling,
-			reinterpret_cast<vec4*>(parameter_args.rotation), parameter_args.dc, parameter_args.opacity, slot,
-			parameter_args.dc_planes,
-			parameter_args.dc_stride, (float)structure_child_scale_power, (float)structure_child_opacity_scale},
+			reinterpret_cast<vec4*>(parameter_args.rotation), reinterpret_cast<float3*>(parameter_args.dc),
+			parameter_args.opacity, slot,
+			(float)structure_child_scale_power, (float)structure_child_opacity_scale},
 			stream);
 	auto survivor_mask = at::empty({capacity}, bool_opts);
 	DENSIFICATION::markSurvivors(PruneMaskArgs<StructureEventGaussians>{
@@ -403,7 +392,6 @@ StructureDensifyAndPruneResult StructureDensifyAndPruneCUDA(
 	const StructureParents& parents, const at::Tensor& freq_stats,
 	const at::Tensor& probe_count, const at::Tensor& probe_lossgrad, const bool probes,
 	int64_t capacity, int64_t probe_used, const std::vector<at::Tensor>& tensors,
-	const std::vector<int64_t>& gaussian_dims,
 	const SplitParameters& parameters, at::Tensor& probe_slot_tensor,
 	const instantgs::CompiledDensityEvent& event, const instantgs::DensitySettings& settings,
 	instantgs::TrainingStorage& storage, const STORAGE::GatherRequest& request)
@@ -416,7 +404,7 @@ StructureDensifyAndPruneResult StructureDensifyAndPruneCUDA(
 		probe_slot, probe_count, probe_lossgrad, density.probe_split_ratio_threshold,
 		density.probe_loss_ratio_threshold, kProbeLossEpsilon, probes, capacity, probe_used, stream);
 	const auto [survivor_indices, child_parents] = emitStructureChildrenAndSelectSurvivors(plan, probes, n64,
-		capacity, probe_used, tensors, gaussian_dims, parameters, probe_slot_tensor,
+		capacity, probe_used, tensors, parameters, probe_slot_tensor,
 		density.structure_child_opacity_scale, density.structure_child_scale_power,
 		parents.prune, settings.prune_min_opacity, settings.prune_max_scale, stream);
 	const auto readback = beginEventReadback(plan.event_counts_and_flags.data_ptr<int64_t>(), kEvCount, stream);
@@ -492,8 +480,7 @@ LongAxisSplitAndPruneResult LongAxisSplitAndPruneCUDA(const at::Tensor& densify_
 		(float)density.densify_child_shrink, (float)density.densify_child_opacity_scale,
 		(float)density.densify_child_offset,
 		parameter_args.xyz, parameter_args.scaling, parameter_args.rotation, parameter_args.dc, parameter_args.opacity,
-		parameter_args.dc_planes,
-		parameter_args.dc_stride, probes, slot, (long long)(has_probe ? probe_used : 0), stream);
+		probes, slot, (long long)(has_probe ? probe_used : 0), stream);
 	DENSIFICATION::markSurvivors(PruneMaskArgs<DensifyGaussians>{
 		(int)mask_gaussians, DensifyGaussians{n, count, (long long)capacity}, parameter_args.opacity, parameter_args.scaling,
 		(float)density.densify_prune_min_opacity, settings.prune_max_scale > 0.0 ? 1 : 0,
@@ -520,9 +507,9 @@ LongAxisSplitAndPruneResult LongAxisSplitAndPruneCUDA(const at::Tensor& densify_
 		first_child_slot = n64;
 		auto child_slots = storage.tensors[STORAGE::kProbeSlot].slice(0, n64, n64 + K);
 		STORAGE::AssignProbeSlotsCUDA(child_slots, first_child_slot);
-		auto all_planes = request;
-		all_planes.parameter_coefficients = kShRestCoefficients;
-		gather = STORAGE::prepareGather(storage, all_planes, false);
+		auto all_coefficients = request;
+		all_coefficients.parameter_coefficients = kShRestCoefficients;
+		gather = STORAGE::prepareGather(storage, all_coefficients, false);
 	}
 	STORAGE::gatherGaussians(storage, std::move(gather), order, shRestSources(n64, int64Data(gaussians), K));
 	return {survivors, K, has_probe ? first_child_slot + K : probe_used, LongAxisSplitOutcome::Gathered};
@@ -624,17 +611,17 @@ enum class MomentState { AlreadyCleared, ClearNow };
 void releaseStructureStatistics(TrainingStorage& storage)
 {
 	auto& tensors = storage.tensors;
-	const auto density_key = scratchKey(tensors[kDensity], 0);
+	const auto density_key = scratchKey(tensors[kDensity]);
 	for (const auto slot : {kProbeSlot, kFreqStats}) {
 		if (!tensors[slot].defined())
 			continue;
-		const auto key = scratchKey(tensors[slot], 0);
+		const auto key = scratchKey(tensors[slot]);
 		if (key != density_key)
 			storage.scratch.erase(key);
 	}
 	auto& bindings = storage.bindings;
 	bindings.erase(std::remove_if(bindings.begin(), bindings.end(), [&](const StorageView& binding) {
-		const auto& [view, slot, group, dim, adam_state, exponent] = binding;
+		const auto& [view, slot] = binding;
 		if (slot < kFreqStats || slot > kProbeSlot)
 			return false;
 		tensors[slot].reset();
@@ -653,12 +640,11 @@ SplitParameters splitParameters(const StorageTensors& tensors)
 void decayOpacity(TrainingStorage& storage, const CompiledDensityEvent& event, double decay, MomentState moment_state)
 {
 	std::vector<at::Tensor> moments;
-	std::vector<int64_t> dims;
 	if (moment_state == MomentState::ClearNow) {
-		std::tie(moments, dims) = momentTensors(storage.tensors, event.sh_rest_coefficients);
+		moments = momentTensors(storage.tensors, storage.gaussian_count);
 		storage.moments_zeroed_step = event.iteration;
 	}
-	DecayOpacityCUDA(storage.opacity, decay, moments, dims);
+	DecayOpacityCUDA(storage.opacity, decay, moments);
 }
 
 StructureParents selectStructureParents(TrainingStorage& storage, const StructureDensity& density,
@@ -697,13 +683,10 @@ StructureGaussians structureDensifyWithCapacityRetry(TrainingStorage& storage, c
 		auto counts = probes ? storage.tensors[kProbeCount] : at::Tensor{};
 		auto lossgrad = probes ? storage.tensors[kProbeLossgrad] : at::Tensor{};
 		std::vector<at::Tensor> tensors;
-		std::vector<int64_t> dims;
-		for (const auto slot : {kXyz, kDc, kOpacity, kScale, kRotation}) {
+		for (const auto slot : {kXyz, kDc, kOpacity, kScale, kRotation})
 			tensors.push_back(storage.tensors[slot]);
-			dims.push_back(slot == kDc);
-		}
 		const auto result = StructureDensifyAndPruneCUDA(parents, frequency_stats, counts, lossgrad, probes, capacity,
-				probes ? probe_slots_used : 0, tensors, dims, parameters, slot, event, settings, storage, request);
+				probes ? probe_slots_used : 0, tensors, parameters, slot, event, settings, storage, request);
 		const auto added = result.clones + result.children;
 		if (result.retry) {
 			if (gaussian_count + added > capacity) {
@@ -765,7 +748,6 @@ void densifyAndPrune(TrainingStorage& storage, const CompiledDensityEvent& event
 {
 	const auto retain = event.retained_statistics;
 	const auto& density = settings.structure;
-	const auto coefficients = event.sh_rest_coefficients;
 	const auto parents = selectStructureParents(storage, density, settings.prune_min_opacity, event);
 	const bool retain_probe_slots = retain.structure && probes;
 	const auto result = structureDensifyWithCapacityRetry(storage, parents, event, settings, probes);
@@ -783,13 +765,12 @@ void densifyAndPrune(TrainingStorage& storage, const CompiledDensityEvent& event
 	}
 	if (retain.densification)
 		accumulators.push_back(statistics.densification_statistics);
-	const auto [moments, dims] = momentTensors(storage.tensors, coefficients);
 	auto slots = retain_probe_slots ? statistics.probe_slot : storage.empty_indices;
 	probe_slots_used = probes ? live : 0;
 	rebindGaussians(storage, live, probe_slots_used);
 	storage.moments_zeroed_step = event.iteration;
 	constexpr double kOpacityCeiling = 0.8;
-	ResetOpacityCUDA(storage.opacity, kOpacityCeiling, moments, dims, slots);
+	ResetOpacityCUDA(storage.opacity, kOpacityCeiling, momentTensors(storage.tensors, live), slots);
 	ZeroTensorsCUDA(accumulators);
 	if (!retain.structure) {
 		releaseStructureStatistics(storage);

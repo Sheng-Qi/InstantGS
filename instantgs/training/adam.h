@@ -25,7 +25,6 @@ struct ShAdamState
 	STORAGE::ShRestValue* param;
 	STORAGE::AdamRgbBits* state;
 	STORAGE::AdamExponent* exponents;
-	long long gaussian_stride;
 	int gaussian_count;
 	float beta1;
 	float beta2;
@@ -65,9 +64,8 @@ struct AdamStep
 	std::make_unsigned_t<STORAGE::AdamElementWord>* xyz_moments;
 	STORAGE::AdamExponent* xyz_exponents;
 	STORAGE::Parameter* dc_param;
-	STORAGE::AdamRgbBits* dc_words;
-	STORAGE::AdamExponent* dc_exponents;
-	long long dc_stride;
+	STORAGE::AdamRgbBits* sh_state;
+	STORAGE::AdamExponent* sh_exponents;
 	STORAGE::Parameter* opacity_param;
 	std::make_unsigned_t<STORAGE::AdamElementWord>* opacity_moments;
 	STORAGE::AdamExponent* opacity_exponents;

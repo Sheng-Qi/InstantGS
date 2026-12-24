@@ -33,15 +33,15 @@ __device__ __forceinline__ unsigned char quantizeU8(const __half value)
 }
 
 __device__ vec3 computeColorFromSH(int idx, int deg, const vec3 pos,
-	const vec3* campos, const float* dc, const signed char* sh_rest, uint32_t& clamp_bits, int sh_stride)
+	const vec3* campos, const vec3* dc, const signed char* sh_rest, uint32_t& clamp_bits)
 {
-	vec3 result = SH_C0 * vec3(dc[idx], dc[sh_stride + idx], dc[2 * (long long)sh_stride + idx]);
+	vec3 result = SH_C0 * dc[idx];
 
 	if (deg > 0)
 	{
 		float inverse;
 		const ShDirection d(viewDirection(pos - *campos, inverse));
-		ShRestReader sh(sh_rest, (long long)sh_stride, idx);
+		ShRestReader sh(sh_rest, idx);
 		forEachRestCoefficient(deg, [&](int k) { result = result + shRestBasis(k, d) * sh[k]; });
 	}
 	result += 0.5f;
@@ -153,9 +153,8 @@ struct PreprocessArgs
 	const vec3* scales;
 	const vec4* rotations;
 	const float* opacities;
-	const float* dc;
+	const vec3* dc;
 	const signed char* sh_rest;
-	int sh_stride;
 	uint32_t* clamped_bits;
 	const float* viewmatrix;
 	const vec3* cam_pos;
@@ -332,7 +331,7 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 		return true;
 
 	const vec3 result = computeColorFromSH(
-		idx, a.D, vec3(p_orig.x, p_orig.y, p_orig.z), campos, a.dc, a.sh_rest, clamp_bits, a.sh_stride);
+		idx, a.D, vec3(p_orig.x, p_orig.y, p_orig.z), campos, a.dc, a.sh_rest, clamp_bits);
 	a.rgb_opacity[splat] = { __floats2half2_rn(result.x, result.y),
 		__halves2half2(__float2half_rn(result.z), opacityExponent(opacity_h)) };
 
@@ -551,7 +550,7 @@ void FORWARD::preprocess(
 	const bool batch = B > 1;
 	PreprocessArgs args = {B, scene.P, scene.D, scene.means3D, reinterpret_cast<const vec3*>(scene.scales),
 		reinterpret_cast<const vec4*>(scene.rotations), scene.opacities,
-		scene.dc, scene.sh_rest, scene.sh_stride, clamped_bits,
+		reinterpret_cast<const vec3*>(scene.dc), scene.sh_rest, clamped_bits,
 		cams.viewmatrix, reinterpret_cast<const vec3*>(cams.campos), scene.compact_box_mult,
 		make_float2(0.5f * (float)(W - 1), 0.5f * (float)(H - 1)),
 		lastPixelCentre(W, H), offGridBounds(out.grid, scene.compact_box_mult), {}, cams.image_indices,

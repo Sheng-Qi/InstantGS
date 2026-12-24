@@ -61,7 +61,6 @@ struct AdamRegistration
 	std::array<void*, ADAM::kGroups> params{};
 	std::array<void*, ADAM::kGroups> moments{};
 	std::array<void*, ADAM::kGroups> exponents{};
-	int64_t dc_stride = 0;
 	const instantgs::MainAdamSteps* steps = nullptr;
 	std::array<AdamGroupTensors, 3> owners;
 };

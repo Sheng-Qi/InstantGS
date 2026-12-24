@@ -23,7 +23,7 @@ __device__ __forceinline__ float meanSquareMomentWeight(const float beta2)
 	return __fmul_rn(1.0f - beta2, 1.0f / 3.0f);
 }
 
-__device__ __forceinline__ unsigned int sharedSecondMomentStep(float* __restrict__ param, const long long plane_stride,
+__device__ __forceinline__ unsigned int sharedSecondMomentStep(float* __restrict__ param,
 	unsigned int* __restrict__ word_address, const unsigned int word, const unsigned int exponents,
 	const float (&gradients)[3], const bool live, const bool update,
 	const float beta1, const float beta2, const float moment2_weight, const float eps,
@@ -51,8 +51,8 @@ __device__ __forceinline__ unsigned int sharedSecondMomentStep(float* __restrict
 		delta[k] = update ? __fmul_rn(__fmul_rn(step_size, next_m1), inv_denominator) : 0.0f;
 		if (param != nullptr && live && update)
 		{
-			const float old_param = param[k * plane_stride];
-			storeParamIfChanged(param[k * plane_stride], old_param, __fsub_rn(old_param, delta[k]));
+			const float old_param = param[k];
+			storeParamIfChanged(param[k], old_param, __fsub_rn(old_param, delta[k]));
 		}
 		const float stored = update ? next_m1 : old_value[k];
 		m1_exponent[k] = blockExponent(warpMaxAbsLive(stored, live));
@@ -76,42 +76,46 @@ __device__ __forceinline__ unsigned int resetDensificationStatsWord(const unsign
 		: source_stats[element] & kDensificationMetadataMask;
 }
 
+__device__ __forceinline__ unsigned int* shStateRow(unsigned int* state, const int row, const long long gaussian)
+{
+	return recordRow<ADAM::sh_rest::kStateRows>(state, row, gaussian);
+}
+
+__device__ __forceinline__ unsigned int* shStateExponentWords(signed char* exponents, const long long gaussian)
+{
+	return reinterpret_cast<unsigned int*>(recordRow<ADAM::sh_rest::kExponentRows>(exponents, 0, gaussian));
+}
+
 __device__ __forceinline__ void shAdamPrefetchWarpGaussians(const ShAdamState& sh, const int warp_first_gaussian,
 	const int degree)
 {
 	const int coefficients = shRestCoefficients(degree);
 	const int t = (int)(threadIdx.x & 31);
 	if (t < coefficients)
-		prefetchL2(sh.state + (long long)t * sh.gaussian_stride + warp_first_gaussian);
-	else if (t < coefficients + shExponentPlanes(ADAM::sh_rest::statePlanes(coefficients)))
-		prefetchL2(sh.exponents + (long long)(t - coefficients) * sh.gaussian_stride + warp_first_gaussian);
+		prefetchL2(shStateRow(sh.state, t + 1, warp_first_gaussian));
+	else if (t == coefficients)
+		prefetchL2(shStateExponentWords(sh.exponents, warp_first_gaussian));
 }
 
-__device__ __forceinline__ void shAdamPrefetchWarpPlanes(const ShAdamState& sh, const long long warp_first_gaussian,
+__device__ __forceinline__ void shAdamPrefetchWarpValues(const ShAdamState& sh, const int warp_first_gaussian,
 	const int degree)
 {
-	const int coefficients = shRestCoefficients(degree);
-	const int planes = coefficients * kShChannels;
-	const int exponent_planes = shExponentPlanes(coefficients);
-	for (int plane = (int)(threadIdx.x & 31); plane < planes + exponent_planes; plane += 32)
-	{
-		const long long stride = sh.gaussian_stride;
-		const long long offset = plane >= planes ? (kShRestValues + plane - planes) * stride + warp_first_gaussian
-			: plane % kShChannels == 2 ? plane * stride + warp_first_gaussian
-			: (plane / kShChannels * kShChannels) * stride + 2 * warp_first_gaussian + (plane % kShChannels) * 32;
-		prefetchL2(sh.param + offset);
-	}
+	constexpr int kLineRows = 128 / kExponentBlockGaussians;
+	const int row = (int)(threadIdx.x & 31) * kLineRows;
+	const int rows = shRestCoefficients(degree) * kShChannels;
+	if (row < rows + kLineRows)
+		prefetchL2(recordRow<kShRestRows>(sh.param, row < rows ? row : kShRestValues, warp_first_gaussian));
 }
 
 __device__ __forceinline__ void mainAdamPrefetchWarpGaussians(const AdamStep& step, const long long warp_first_gaussian)
 {
 	const int l = (int)(threadIdx.x & 31);
 	const void* line = nullptr;
-	if (l < 3) line = step.dc_param + l * step.dc_stride + warp_first_gaussian;
-	else if (l == 3) line = step.dc_words + warp_first_gaussian;
+	if (l < 3) line = reinterpret_cast<const char*>(step.dc_param + warp_first_gaussian * 3) + l * 128;
+	else if (l == 3) line = shStateRow(step.sh_state, 0, warp_first_gaussian);
 	else if (l < 7) line = reinterpret_cast<const char*>(step.xyz_param + warp_first_gaussian * 3) + (l - 4) * 128;
 	else if (l < 9) line = reinterpret_cast<const char*>(step.xyz_moments + warp_first_gaussian * 3) + (l - 7) * 128;
-	else if (l == 9) line = step.dc_exponents + warp_first_gaussian;
+	else if (l == 9) line = shStateExponentWords(step.sh_exponents, warp_first_gaussian);
 	else if (l == 10) line = step.xyz_exponents + ADAM::main_groups::recordOffset(warp_first_gaussian);
 	else if (l == 11) line = step.opacity_exponents + ADAM::main_groups::recordOffset(warp_first_gaussian);
 	else if (step.ema_opacity != nullptr && l == 12) line = step.ema_opacity + warp_first_gaussian;
@@ -145,10 +149,11 @@ __device__ __forceinline__ ShCoefficientRecord shLoadCoefficient(const ShAdamSta
 	ShCoefficientRecord record = {0u, 0u, 0};
 	if (idx < sh.gaussian_count)
 	{
-		const signed char* const sh_rest = sh.param + (long long)coefficient * kShChannels * sh.gaussian_stride;
-		record.word = sh.state[(long long)coefficient * sh.gaussian_stride + idx];
-		record.red_green = reinterpret_cast<const unsigned short*>(sh_rest)[idx];
-		record.blue = sh_rest[2LL * sh.gaussian_stride + idx];
+		const int lane = (int)(threadIdx.x & 31);
+		const signed char* const sh_rest = shRestRow(sh.param, coefficient, idx);
+		record.word = shStateRow(sh.state, coefficient + 1, idx)[lane];
+		record.red_green = reinterpret_cast<const unsigned short*>(sh_rest)[lane];
+		record.blue = sh_rest[kShBlueOffset + lane];
 	}
 	return record;
 }
@@ -179,16 +184,15 @@ __device__ __forceinline__ void shAdamStepCoefficient(const ShAdamState& sh, con
 	const unsigned int param_exponent_words, unsigned int& next_param_exponent_words)
 {
 	const bool live = idx < sh.gaussian_count;
+	const int lane = (int)(threadIdx.x & 31);
 	float delta[3];
-	const unsigned int next_exponents = ADAM::e4m3::sharedSecondMomentStep(nullptr, 0,
-		sh.state + (long long)coefficient * sh.gaussian_stride + idx, old.word,
+	const unsigned int next_exponents = ADAM::e4m3::sharedSecondMomentStep(nullptr,
+		shStateRow(sh.state, coefficient + 1, idx) + lane, old.word,
 		__shfl_sync(kFullMask, moment_exponent_words, coefficient), gradients, live, update, sh.beta1, sh.beta2,
 		moment2_weight, sh.eps, step_size, inv_bias_correction2_sqrt, step, idx,
 		kAdamStreamShRoot + coefficient * kAdamRgbStreamStride, delta);
 	const unsigned int param_exponents = __shfl_sync(kFullMask, param_exponent_words, coefficient);
-	signed char* const sh_rest = sh.param + (long long)coefficient * kShChannels * sh.gaussian_stride;
-	unsigned short* const red_green = reinterpret_cast<unsigned short*>(sh_rest) + idx;
-	signed char* const blue = sh_rest + 2LL * sh.gaussian_stride + idx;
+	signed char* const sh_rest = shRestRow(sh.param, coefficient, idx);
 	signed char next_values[3];
 	const auto next_param_exponents = quantizeShCoefficient<true, kAdamStreamShRest>([&](int k) {
 		const signed char old_value = k == 2 ? old.blue : unpackShRedGreen(old.red_green, k);
@@ -196,34 +200,14 @@ __device__ __forceinline__ void shAdamStepCoefficient(const ShAdamState& sh, con
 	}, live, true, step, coefficient, idx, next_values);
 	const unsigned short next_red_green = packShRedGreen(next_values[0], next_values[1]);
 	if (live && next_red_green != old.red_green)
-		*red_green = next_red_green;
+		reinterpret_cast<unsigned short*>(sh_rest)[lane] = next_red_green;
 	if (live && next_values[2] != old.blue)
-		*blue = next_values[2];
-	if ((int)(threadIdx.x & 31) == coefficient)
+		sh_rest[kShBlueOffset + lane] = next_values[2];
+	if (lane == coefficient)
 	{
 		next_moment_exponent_words = next_exponents;
 		next_param_exponent_words = next_param_exponents;
 	}
-}
-
-__device__ __forceinline__ unsigned int shLoadExponents(const signed char* planes, const long long stride,
-	const int idx, const int coefficients, const int first)
-{
-	const int lane = (int)(threadIdx.x & 31);
-	if (lane >= coefficients)
-		return 0u;
-	return *reinterpret_cast<const unsigned int*>(planes + shExponentWordOffset(lane + first, stride,
-		exponentBlockFirstGaussian(idx)));
-}
-
-__device__ __forceinline__ void shStoreExponents(signed char* planes, const long long stride, const int idx,
-	const int coefficients, const int first, const unsigned int words, const unsigned int next_words)
-{
-	const int lane = (int)(threadIdx.x & 31);
-	if (lane < coefficients && next_words != words)
-		*reinterpret_cast<unsigned int*>(planes + shExponentWordOffset(lane + first, stride,
-			exponentBlockFirstGaussian(idx)))
-			= next_words;
 }
 
 constexpr int kShBatchThreads = 128;
@@ -293,10 +277,13 @@ __device__ __forceinline__ void shAdamStepGaussian(const ShAdamState& sh, const 
 	if (!__any_sync(kFullMask, active) || degree <= 0)
 		return;
 	const int coefficients = shRestCoefficients(degree);
-	signed char* const param_planes = sh.param + kShRestValues * sh.gaussian_stride;
-	const unsigned int moment_exponent_words = shLoadExponents(sh.exponents, sh.gaussian_stride, idx, coefficients, 1);
+	const int lane = (int)(threadIdx.x & 31);
+	unsigned int* const moment_exponents = shStateExponentWords(sh.exponents, idx) + 1 + lane;
+	unsigned int* const param_exponents =
+		reinterpret_cast<unsigned int*>(recordRow<kShRestRows>(sh.param, kShRestValues, idx)) + lane;
+	const unsigned int moment_exponent_words = lane < coefficients ? *moment_exponents : 0u;
 	unsigned int next_moment_exponent_words = moment_exponent_words;
-	const unsigned int param_exponent_words = shLoadExponents(param_planes, sh.gaussian_stride, idx, coefficients, 0);
+	const unsigned int param_exponent_words = lane < coefficients ? *param_exponents : 0u;
 	unsigned int next_param_exponent_words = param_exponent_words;
 	const ShDirection d[kRegisterViews] = {ShDirection(direction[0]), ShDirection(direction[1])};
 	const float moment2_weight = ADAM::e4m3::meanSquareMomentWeight(sh.beta2);
@@ -309,10 +296,10 @@ __device__ __forceinline__ void shAdamStepGaussian(const ShAdamState& sh, const 
 		shAdamStepCoefficient(sh, idx, k, old, gradients, step_size, inv_bias_correction2_sqrt, step, moment2_weight,
 			active, moment_exponent_words, next_moment_exponent_words, param_exponent_words, next_param_exponent_words);
 	}
-	shStoreExponents(sh.exponents, sh.gaussian_stride, idx, coefficients, 1, moment_exponent_words,
-		next_moment_exponent_words);
-	shStoreExponents(param_planes, sh.gaussian_stride, idx, coefficients, 0, param_exponent_words,
-		next_param_exponent_words);
+	if (next_moment_exponent_words != moment_exponent_words)
+		*moment_exponents = next_moment_exponent_words;
+	if (next_param_exponent_words != param_exponent_words)
+		*param_exponents = next_param_exponent_words;
 }
 
 __device__ __forceinline__ float loadEmaResidual(const EmaResidual* residual)
@@ -539,13 +526,13 @@ __device__ __forceinline__ void dcAdamStepGaussian(const AdamStep& step, const i
 {
 	if (update_mask == 0u)
 		return;
-	unsigned int* const exponent_address =
-		reinterpret_cast<unsigned int*>(step.dc_exponents + shExponentWordOffset(0, 0, exponentBlockFirstGaussian(idx)));
+	unsigned int* const state = shStateRow(step.sh_state, 0, idx) + (threadIdx.x & 31);
+	unsigned int* const exponent_address = shStateExponentWords(step.sh_exponents, idx);
 	const unsigned int exponents = *exponent_address;
 	float delta[3];
 	const bool live = idx < gaussian_count;
-	const unsigned int next_exponents = ADAM::e4m3::sharedSecondMomentStep(step.dc_param + idx, step.dc_stride,
-		step.dc_words + idx, live ? step.dc_words[idx] : 0u, exponents, gradients, live, update, step.beta1,
+	const unsigned int next_exponents = ADAM::e4m3::sharedSecondMomentStep(step.dc_param + idx * 3ll,
+		state, live ? *state : 0u, exponents, gradients, live, update, step.beta1,
 		step.beta2, ADAM::e4m3::meanSquareMomentWeight(step.beta2), step.eps, step.dc_step,
 		step.inv_bias_correction2_sqrt, step.adam_step, idx, kAdamStreamDc, delta);
 	if ((threadIdx.x & 31) == 0 && next_exponents != exponents)

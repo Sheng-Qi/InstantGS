@@ -55,8 +55,6 @@ struct IterationSettingsTable {
 };
 
 using StackedCameraTransforms = std::pair<at::Tensor, at::Tensor>;
-enum class ParameterLayout { RowMajor, ShDc, ShRest };
-at::Tensor parameterView(const at::Tensor& tensor, ParameterLayout layout, int64_t gaussian_count);
 
 struct DrawShape {
   int batch, height, width;

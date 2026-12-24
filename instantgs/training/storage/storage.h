@@ -35,13 +35,10 @@ void AppendBboxFacesCUDA(at::Tensor &xyz, at::Tensor &features_dc, at::Tensor &s
 	const std::vector<double> &low, const std::vector<double> &high, int64_t grid, double opacity_value);
 
 void ZeroTensorsCUDA(const std::vector<at::Tensor> &tensors);
-void ZeroGaussianRangeCUDA(const std::vector<at::Tensor> &tensors, const std::vector<int64_t> &gaussian_dims,
-	const int64_t append_begin, const int64_t append_end);
 using GatherTensors = std::pair<at::Tensor, at::Tensor>;
 
 struct GatherCopy {
 	GatherTensors tensors;
-	int64_t gaussian_dim;
 	GatherMode mode;
 };
 enum class MomentGroup { Xyz, Sh, Opacity, Scale, Rotation };
@@ -55,7 +52,7 @@ struct GatherWave {
 };
 struct GatherArgs {
 	std::vector<GatherWave> waves;
-	int64_t sh_rest_coefficients = 0;
+	int64_t sh_rest_coefficients = 0, adam_coefficients = 0;
 	unsigned int rounding_step = 0;
 	bool moment_reset = false;
 	at::Tensor moment_reset_mask;
@@ -63,15 +60,13 @@ struct GatherArgs {
 };
 void GatherGaussiansMappedCUDA(const GatherArgs& gather, const at::Tensor &indices,
 	const ShRestSourceMap &sh_rest_sources);
-void CopyStorageRangeCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t gaussian_dim,
-	const int64_t elements, const bool zero_tail);
-void CopyShRestBlocksCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t gaussian_count);
+void CopyStorageRangeCUDA(const at::Tensor &source, const at::Tensor &destination, const int64_t elements,
+	const bool zero_tail);
 void CompactProbeTensorsCUDA(const std::vector<at::Tensor> &sources, const std::vector<at::Tensor> &destinations,
 	at::Tensor &slot, const int64_t n);
-void DecayOpacityCUDA(at::Tensor &opacity, const double decay, const std::vector<at::Tensor> &moment_tensors,
-	const std::vector<int64_t> &gaussian_dims);
+void DecayOpacityCUDA(at::Tensor &opacity, const double decay, const std::vector<at::Tensor> &moment_tensors);
 void ResetOpacityCUDA(at::Tensor &opacity, const double ceiling,
-	const std::vector<at::Tensor> &moment_tensors, const std::vector<int64_t> &gaussian_dims, at::Tensor &slot);
+	const std::vector<at::Tensor> &moment_tensors, at::Tensor &slot);
 
 void AssignProbeSlotsCUDA(at::Tensor &slots, const int64_t first);
 
@@ -88,28 +83,31 @@ inline bool probeSlotIndexed(StorageTensor slot)
 	return slot == kProbeCount || slot == kProbeLossgrad;
 }
 
+// Gathers write only the active coefficients of the SH records, so every buffer of them starts as zeros.
+inline bool shRecords(StorageTensor slot)
+{
+	return slot == kRest || slot == kShRest || slot == kShExponents;
+}
+
 struct StorageView {
 	at::Tensor view;
-	StorageTensor tensor, group;
-	int64_t dim;
-	bool adam_state, exponent;
+	StorageTensor tensor;
 };
 
-// A scratch buffer serves tensors that share a per-Gaussian shape, dtype, axis and Adam state slot.
+// A scratch buffer serves tensors that share a per-Gaussian shape, dtype and Adam state slot.
 struct ScratchKey {
 	std::vector<int64_t> shape;
 	at::ScalarType dtype;
-	int64_t dim;
 	StorageTensor state_tensor;
-	auto tied() const { return std::tie(shape, dtype, dim, state_tensor); }
+	auto tied() const { return std::tie(shape, dtype, state_tensor); }
 	bool operator<(const ScratchKey& other) const { return tied() < other.tied(); }
 	bool operator==(const ScratchKey& other) const { return tied() == other.tied(); }
 	bool operator!=(const ScratchKey& other) const { return tied() != other.tied(); }
 };
 using ScratchTensors = std::map<ScratchKey, at::Tensor>;
-ScratchKey scratchKey(std::vector<int64_t> shape, at::ScalarType dtype, int64_t dim,
+ScratchKey scratchKey(std::vector<int64_t> shape, at::ScalarType dtype,
 	StorageTensor state_tensor = kStorageTensorCount);
-ScratchKey scratchKey(const at::Tensor& tensor, int64_t dim, StorageTensor state_tensor = kStorageTensorCount);
+ScratchKey scratchKey(const at::Tensor& tensor, StorageTensor state_tensor = kStorageTensorCount);
 
 struct GatherAdamField {
 	MomentGroup group;
@@ -118,7 +116,6 @@ struct GatherAdamField {
 
 struct GatherTensor {
 	StorageTensor tensor;
-	int64_t gaussian_dim;
 	std::variant<GatherMode, GatherAdamField> field;
 };
 
@@ -223,8 +220,7 @@ int64_t growStorage(TrainingStorage& storage, int64_t old_capacity, int64_t need
 		int64_t probe_slots_used);
 void rebindGaussians(TrainingStorage& storage, int64_t live, int64_t probe_slots_used);
 void rebindDensityGaussians(TrainingStorage& storage, int64_t live);
-std::pair<std::vector<at::Tensor>, std::vector<int64_t>> momentTensors(const STORAGE::StorageTensors& tensors,
-		int64_t coefficients);
+std::vector<at::Tensor> momentTensors(const STORAGE::StorageTensors& tensors, int64_t gaussian_count);
 STORAGE::GatherRequest historyGatherRequest(TrainingStorage& storage, RetainedStatistics retain, int64_t coefficients,
 		int64_t iteration);
 
