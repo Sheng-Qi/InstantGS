@@ -200,12 +200,12 @@ void TrainingState::backward_step(size_t iteration, const std::optional<at::Tens
   pending_split_call = nullptr;
 
   if (extra_grad_nchw.has_value() && extra_grad_nchw->defined() && extra_grad_nchw->numel() > 0) {
-    const auto g = extra_grad_nchw->to(at::kHalf).contiguous();
+    const auto g = extra_grad_nchw->to(at::kFloat).contiguous();
     const int views = static_cast<int>(camera_batch.targets.size());
     const int height = static_cast<int>(camera_batch.targets[0].size(1));
     const int width = static_cast<int>(camera_batch.targets[0].size(2));
     COLOR_TRANSFORM::addNchwGradToPx2(views, height, width,
-        reinterpret_cast<const __half*>(g.data_ptr()),
+        g.data_ptr<float>(),
         reinterpret_cast<__half2*>(pixels.gradient_px2.data_ptr()),
         c10::cuda::getCurrentCUDAStream());
   }

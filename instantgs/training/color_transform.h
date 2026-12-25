@@ -84,5 +84,5 @@ void bgGridBackwardAndStep(int B, int H, int W, const uint32_t* n_contrib, const
 
 void unpackPx2ToNchw(int B, int H, int W, const __half2* in_px2, __half* out_nchw, cudaStream_t stream);
 
-void addNchwGradToPx2(int B, int H, int W, const __half* grad_nchw, __half2* grad_px2, cudaStream_t stream);
+void addNchwGradToPx2(int B, int H, int W, const float* grad_nchw, __half2* grad_px2, cudaStream_t stream);
 }

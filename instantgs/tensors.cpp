@@ -663,6 +663,7 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 	const SpatialBg spatial_bg = buildSpatialBg(d, B, bg_f32_ptr, H, W);
 	const Rasterizer::ImageSettings image{W, H, nullptr, spatial_bg};
 	Temporal4DArgs temporal{};
+	temporal.reg_opacity_weight = s.reg_opacity_weight;
 	if (s.t_center.defined() && s.t_center.numel() > 0)
 	{
 		temporal.t_center = s.t_center.data_ptr<float>();
@@ -687,7 +688,6 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 		temporal.motion_lr = s.motion_lr;
 		temporal.t_scale_min = s.t_scale_min;
 		temporal.t_scale_weight = s.t_scale_weight;
-		temporal.reg_opacity_weight = s.reg_opacity_weight;
 		temporal.sparse = optimizer.step.sparse;
 		if (s.delta_time.defined() && s.delta_time.numel() > 0 && s.delta_time_lr > 0.0f)
 		{

@@ -658,8 +658,14 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 			float accumulated = 0.0f;
 			#pragma unroll
 			for (int v = 0; v < B; ++v)
+			{
 				if (viewVisible(visible_views, v))
+				{
 					accumulated += dL_dopacity[(size_t)v * (size_t)P + (size_t)idx];
+					if (temporal.reg_opacity_weight > 0.0f)
+						accumulated += temporal.reg_opacity_weight / (float)(B * P);
+				}
+			}
 			opacity_gradient = accumulated * (1.0f - sig) * sig;
 		}
 		else

@@ -688,7 +688,7 @@ __global__ void unpackPx2ToNchwCUDA(int B, int H, int W, const __half2* __restri
 		out_nchw[(size_t)vc * plane + (y0 + 1u) * W + x] = __high2half(h);
 }
 
-__global__ void addNchwGradToPx2CUDA(int B, int H, int W, const __half* __restrict__ grad_nchw,
+__global__ void addNchwGradToPx2CUDA(int B, int H, int W, const float* __restrict__ grad_nchw,
 	__half2* __restrict__ grad_px2, float scale)
 {
 	const int px2_rows = pixel2Rows(H);
@@ -700,9 +700,9 @@ __global__ void addNchwGradToPx2CUDA(int B, int H, int W, const __half* __restri
 	const size_t px2_count = (size_t)W * (size_t)px2_rows;
 	const size_t plane = (size_t)H * (size_t)W;
 	const size_t y0 = (size_t)(2 * ry);
-	const float g0 = __half2float(grad_nchw[(size_t)vc * plane + y0 * W + x]) * scale;
+	const float g0 = grad_nchw[(size_t)vc * plane + y0 * W + x] * scale;
 	const float g1 = (y0 + 1u < (size_t)H)
-		? __half2float(grad_nchw[(size_t)vc * plane + (y0 + 1u) * W + x]) * scale : 0.0f;
+		? grad_nchw[(size_t)vc * plane + (y0 + 1u) * W + x] * scale : 0.0f;
 	const size_t dst = (size_t)vc * px2_count + (size_t)ry * W + x;
 	const __half2 cur = grad_px2[dst];
 	grad_px2[dst] = __floats2half2_rn(__low2float(cur) + g0, __high2float(cur) + g1);
@@ -802,7 +802,7 @@ void COLOR_TRANSFORM::unpackPx2ToNchw(int B, int H, int W, const __half2* in_px2
 	launch_graph::launchKernel(stream, unpackPx2ToNchwCUDA, grid, block, 0u, B, H, W, in_px2, out_nchw);
 }
 
-void COLOR_TRANSFORM::addNchwGradToPx2(int B, int H, int W, const __half* grad_nchw, __half2* grad_px2,
+void COLOR_TRANSFORM::addNchwGradToPx2(int B, int H, int W, const float* grad_nchw, __half2* grad_px2,
 	cudaStream_t stream)
 {
 	const float scale = (float)B * pixelGradientScale(H * W);
