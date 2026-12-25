@@ -217,6 +217,22 @@ struct TrainingStorage {
 	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
 	double delta_time_lr = 0.0, time_reg_weight = 1e-4;
 	int num_time_cameras = 0;
+	// Native ColorTransform (CameraColorTransform / BilateralGrid) & Background BilateralGrid
+	int color_tf_mode = 0;  // 0=none, 1=camera, 2=bilateral
+	int num_color_cameras = 0;
+	int color_tf_grid_w = 8, color_tf_grid_y = 16, color_tf_grid_x = 16;
+	double color_tf_lr = 0.0, color_tf_tv_weight = 1.0;
+	bool color_tf_use_alpha = true;
+	at::Tensor init_color_tf_params;
+	bool bg_grid_enabled = false;
+	int bg_grid_w = 8, bg_grid_y = 16, bg_grid_x = 16;
+	double bg_grid_lr = 0.0, bg_grid_tv_weight = 1.0;
+	at::Tensor init_bg_grid_params;
+	// Native 6-DoF Camera Pose optimization (train_camera=true)
+	int num_pose_cameras = 0;
+	double cam_rot_lr = 0.0, cam_trans_lr = 0.0;
+	double cam_rot_reg = 1e-4, cam_trans_reg = 1e-4;
+	at::Tensor init_pose_R0, init_pose_T0, view_to_pose_cam;
 	std::map<std::pair<bool, bool>, GatherGroups> gather_groups;
 
 	const GatherGroups& gather(RetainedStatistics retain);
@@ -230,6 +246,20 @@ struct StorageSettings {
 	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
 	double delta_time_lr = 0.0, time_reg_weight = 1e-4;
 	int num_time_cameras = 0;
+	int color_tf_mode = 0;
+	int num_color_cameras = 0;
+	int color_tf_grid_w = 8, color_tf_grid_y = 16, color_tf_grid_x = 16;
+	double color_tf_lr = 0.0, color_tf_tv_weight = 1.0;
+	bool color_tf_use_alpha = true;
+	at::Tensor init_color_tf_params;
+	bool bg_grid_enabled = false;
+	int bg_grid_w = 8, bg_grid_y = 16, bg_grid_x = 16;
+	double bg_grid_lr = 0.0, bg_grid_tv_weight = 1.0;
+	at::Tensor init_bg_grid_params;
+	int num_pose_cameras = 0;
+	double cam_rot_lr = 0.0, cam_trans_lr = 0.0;
+	double cam_rot_reg = 1e-4, cam_trans_reg = 1e-4;
+	at::Tensor init_pose_R0, init_pose_T0, view_to_pose_cam;
 };
 
 std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters& model, const StorageSettings& settings,

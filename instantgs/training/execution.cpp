@@ -10,7 +10,7 @@
 
 namespace
 {
-constexpr int kBackwardRecordsMax = 5;
+constexpr int kBackwardRecordsMax = 16;
 }
 
 void launchPendingIteration(Execution& execution)

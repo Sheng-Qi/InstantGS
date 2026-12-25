@@ -74,6 +74,18 @@ struct RenderState {
                                  settings.compact_box_mult, scratch, color_out, flow_out, depth_scale);
   }
 
+  std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> render_all(
+      const Camera& viewpoint_camera, bool need_depth, bool need_flow)
+  {
+    const int h = viewpoint_camera.image_height, w = viewpoint_camera.image_width;
+    auto color_out = at::empty({NUM_CHANNELS, h, w}, settings.background.options().dtype(at::kHalf));
+    auto alpha_out = at::empty({h, w}, settings.background.options().dtype(at::kFloat));
+    auto depth_out = need_depth ? at::empty({h, w}, settings.background.options().dtype(at::kFloat)) : at::Tensor{};
+    auto flow_out = need_flow ? at::empty({2, h, w}, settings.background.options().dtype(at::kFloat)) : at::Tensor{};
+    return renderForwardAll(settings.background, parameters, viewpoint_camera, sh_degree,
+                            settings.compact_box_mult, scratch, color_out, alpha_out, depth_out, flow_out, depth_scale);
+  }
+
   py::list render_byte_images(const py::sequence& views)
   {
     py::list images(views.size());
@@ -100,6 +112,8 @@ void bindRenderState(py::module_& raster)
     .def("render", &RenderState::render, py::arg("camera"), py::kw_only(), py::arg("out") = std::nullopt)
     .def("render_with_depth", &RenderState::render_with_depth, py::arg("camera"))
     .def("render_with_flow", &RenderState::render_with_flow, py::arg("camera"))
+    .def("render_all", &RenderState::render_all, py::arg("camera"),
+         py::arg("need_depth") = false, py::arg("need_flow") = false)
     .def("render_byte_images", &RenderState::render_byte_images);
 }
 

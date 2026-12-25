@@ -1127,14 +1127,19 @@ __device__ __forceinline__ void storeRender(ForwardPixel<VARIANT>* __restrict__ 
 template <ForwardVariant VARIANT>
 __device__ __forceinline__ void storePixel(ForwardPixel<VARIANT>* __restrict__ out_color,
 	const uint32_t color_plane, const uint32_t color_pix_id, const float total[NUM_CHANNELS], const float T,
-	const float* __restrict__ bg_color, const uint8_t* __restrict__ bg_img, const uint32_t bg_plane,
-	const uint32_t pix_id)
+	const float* __restrict__ bg_color, const SpatialBg& spatial_bg, const uint32_t cam_slot,
+	const uint32_t bg_plane, const uint32_t pix_id)
 {
+	const float* const bg_f = spatial_bg.bg_f32[cam_slot];
+	const uint8_t* const bg_u8 = spatial_bg.ptr[cam_slot];
+	const bool use_solid = spatial_bg.use_solid[cam_slot];
 	float c[NUM_CHANNELS];
 	#pragma unroll
 	for (int ch = 0; ch < NUM_CHANNELS; ch++)
 	{
-		const float bg = bg_img != nullptr ? byteToNormalized(bg_img[ch * bg_plane + pix_id]) : bg_color[ch];
+		const float bg = bg_f != nullptr ? bg_f[ch * bg_plane + pix_id]
+			: (bg_u8 != nullptr ? byteToNormalized(bg_u8[ch * bg_plane + pix_id])
+			: (use_solid ? spatial_bg.solid_rgb[cam_slot][ch] : bg_color[ch]));
 		c[ch] = total[ch] * kHalfColorInvScale + T * bg;
 	}
 	__half color[NUM_CHANNELS];
@@ -1148,15 +1153,15 @@ template <ForwardVariant VARIANT>
 __device__ __forceinline__ uint32_t storeTile(const cg::thread_block& block, const bool inside, uint32_t last,
 	const float (&total)[3], const float T, uint32_t* __restrict__ n_contrib, const uint32_t state_pix_id,
 	ForwardPixel<VARIANT>* __restrict__ out_color, const uint32_t color_plane,
-	const uint32_t color_pix_id, const float* __restrict__ bg_color, const uint8_t* __restrict__ bg_img,
-	const uint32_t bg_plane, const uint32_t pix_id,
+	const uint32_t color_pix_id, const float* __restrict__ bg_color, const SpatialBg& spatial_bg,
+	const uint32_t cam_slot, const uint32_t bg_plane, const uint32_t pix_id,
 	typename BlockReduce::TempStorage& temp_storage, uint32_t* __restrict__ max_contrib, const uint32_t tile_id)
 {
 	if (inside)
 	{
 		if constexpr (kStoresTraining<VARIANT>)
 			n_contrib[state_pix_id] = last;
-		storePixel<VARIANT>(out_color, color_plane, color_pix_id, total, T, bg_color, bg_img, bg_plane, pix_id);
+		storePixel<VARIANT>(out_color, color_plane, color_pix_id, total, T, bg_color, spatial_bg, cam_slot, bg_plane, pix_id);
 	}
 	else
 		last = 0u;
@@ -1399,7 +1404,7 @@ __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_spli
 			if constexpr (TRAINING)
 				last = packContributor(last, last_T);
 			last = storeTile<VARIANT>(block, inside, last, total, T, n_contrib, state_pix_id, out_color,
-				color_plane, color_pix_id, bg_color, spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u], bg_plane, pix_id,
+				color_plane, color_pix_id, bg_color, spatial_bg, CAMERA_BATCH ? cam_id : 0u, bg_plane, pix_id,
 				temp_storage, max_contrib, tile_id);
 			if constexpr (TRAINING)
 				writeBucketTiles(block, tile_id, range, firstBucket(per_tile_bucket_offset, tile_id),
@@ -1467,7 +1472,7 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 		TRAINING ? packContributor(px.last_contributor, px.T()) : px.last_contributor, total,
 		__half2float(px.T()) * kHalfColorInvScale, n_contrib, state_pix_id,
 		out_color, color_plane, color_pix_id,
-		bg_color, spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u], bg_plane, pix_id,
+		bg_color, spatial_bg, CAMERA_BATCH ? cam_id : 0u, bg_plane, pix_id,
 		temp_storage, max_contrib, tile_id);
 	if constexpr (TRAINING)
 		writeBucketTiles(block, tile_id, range, first_bucket, bucket_shift, last, bucket_to_tile);
@@ -1722,6 +1727,121 @@ void FORWARD::renderFlow(int W, int H, const uint2* ranges, const uint32_t* poin
 	const dim3 grid(horizontalTiles(W), verticalTiles(H), 1);
 	launch_graph::launchKernel(stream, renderFlowCUDA, grid, dim3(BLOCK_SIZE), 0u,
 		W, H, ranges, point_list, means2D_conic_opacity, flows2d, out_flow);
+}
+
+template <bool WRITE_DEPTH, bool WRITE_FLOW>
+__global__ void __launch_bounds__(BLOCK_SIZE) renderAuxCUDA(
+	const int W, const int H, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
+	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const float* __restrict__ cov2D_depth,
+	const float2* __restrict__ flows2d, float* __restrict__ out_alpha, float* __restrict__ out_depth,
+	float* __restrict__ out_flow)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t tid = block.thread_rank();
+	const uint32_t tile_x = blockIdx.x;
+	const uint32_t tile_y = blockIdx.y;
+	const uint32_t tile_id = tile_y * gridDim.x + tile_x;
+	const int x = (int)(tile_x * BLOCK_X + (tid % BLOCK_X));
+	const int y = (int)(tile_y * BLOCK_Y + (tid / BLOCK_X));
+	const bool inside = (x < W && y < H);
+	const uint2 range = ranges[tile_id];
+	const int count = (int)(range.y - range.x);
+
+	__shared__ float2 s_xy[BLOCK_SIZE];
+	__shared__ float4 s_con_o[BLOCK_SIZE];
+	__shared__ float s_depth[WRITE_DEPTH ? BLOCK_SIZE : 1];
+	__shared__ float2 s_flow[WRITE_FLOW ? BLOCK_SIZE : 1];
+
+	constexpr float kInvConicScale = -2.0f / kLog2e;
+	float T = 1.0f;
+	float D = 0.0f;
+	float Fx = 0.0f, Fy = 0.0f;
+	bool done = !inside;
+	const float px = (float)x, py = (float)y;
+
+	for (int base = 0; base < count; base += BLOCK_SIZE)
+	{
+		if (__syncthreads_and(done))
+			break;
+		const int idx = base + (int)tid;
+		if (idx < count)
+		{
+			const uint32_t gid = point_list[range.x + idx];
+			const Mean2DConicOpacity m = means2D_conic_opacity[gid];
+			const float4 c = unpackConicOpacity(m);
+			s_xy[tid] = m.xy;
+			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
+			if constexpr (WRITE_DEPTH)
+				s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+			if constexpr (WRITE_FLOW)
+				s_flow[tid] = flows2d[gid];
+		}
+		block.sync();
+		const int chunk = min(BLOCK_SIZE, count - base);
+		for (int j = 0; !done && j < chunk; ++j)
+		{
+			const float dx = s_xy[j].x - px;
+			const float dy = s_xy[j].y - py;
+			const float4 co = s_con_o[j];
+			const float power = -0.5f * (co.x * dx * dx + co.z * dy * dy) - co.y * dx * dy;
+			if (power > 0.0f)
+				continue;
+			const float alpha = fminf(kMaxAlpha, co.w * expf(power));
+			if (alpha < (1.0f / 256.0f))
+				continue;
+			const float next_T = T * (1.0f - alpha);
+			if (next_T < (1.0f / 8192.0f))
+			{
+				done = true;
+				break;
+			}
+			const float w = alpha * T;
+			if constexpr (WRITE_DEPTH)
+				D = fmaf(w, s_depth[j], D);
+			if constexpr (WRITE_FLOW)
+			{
+				Fx = fmaf(w, s_flow[j].x, Fx);
+				Fy = fmaf(w, s_flow[j].y, Fy);
+			}
+			T = next_T;
+		}
+		block.sync();
+	}
+	if (inside)
+	{
+		const size_t off = (size_t)y * W + x;
+		if (out_alpha != nullptr)
+			out_alpha[off] = 1.0f - T;
+		if constexpr (WRITE_DEPTH)
+			out_depth[off] = D;
+		if constexpr (WRITE_FLOW)
+		{
+			const size_t plane = (size_t)H * (size_t)W;
+			out_flow[off] = Fx;
+			out_flow[plane + off] = Fy;
+		}
+	}
+}
+
+void FORWARD::renderAux(int W, int H, const uint2* ranges, const uint32_t* point_list,
+	const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
+	float* out_alpha, float* out_depth, float* out_flow, cudaStream_t stream)
+{
+	const bool wd = out_depth != nullptr && cov2D_depth != nullptr;
+	const bool wf = out_flow != nullptr && flows2d != nullptr;
+	const dim3 grid(horizontalTiles(W), verticalTiles(H), 1);
+	auto launch = [&](auto kernel) {
+		launch_graph::launchKernel(stream, kernel, grid, dim3(BLOCK_SIZE), 0u,
+			W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, flows2d, out_alpha, out_depth, out_flow);
+	};
+	if (wd && wf)
+		launch(renderAuxCUDA<true, true>);
+	else if (wd)
+		launch(renderAuxCUDA<true, false>);
+	else if (wf)
+		launch(renderAuxCUDA<false, true>);
+	else
+		launch(renderAuxCUDA<false, false>);
 }
 
 

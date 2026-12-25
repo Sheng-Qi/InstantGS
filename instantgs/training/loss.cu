@@ -31,7 +31,7 @@ struct Targets {
   int valid_h[TARGETS];
   int valid_w[TARGETS];
   uint32_t mask_composite_bits;
-  float bg_color[3];
+  float bg_rgb[TARGETS][3];
 };
 
 struct View {
@@ -42,13 +42,14 @@ struct View {
   int valid_h;
   int valid_w;
   bool composite_bg;
+  float bg_rgb[3];
 };
 
 template <int TARGETS>
 __device__ __forceinline__ View viewOf(const Targets<TARGETS>& img2, unsigned z, unsigned grid_z, int channel_groups) {
   const unsigned views = TARGETS == 2 ? 1u + unsigned(grid_z > unsigned(channel_groups)) : unsigned(TARGETS);
   View view{0, views, img2.per_view[0], img2.fg_mask[0], img2.valid_h[0], img2.valid_w[0],
-            (img2.mask_composite_bits & 1u) != 0u};
+            (img2.mask_composite_bits & 1u) != 0u, {img2.bg_rgb[0][0], img2.bg_rgb[0][1], img2.bg_rgb[0][2]}};
 #pragma unroll
   for (int i = 1; i < TARGETS; ++i) {
     const bool past = z >= unsigned(i * channel_groups);
@@ -58,6 +59,9 @@ __device__ __forceinline__ View viewOf(const Targets<TARGETS>& img2, unsigned z,
     view.valid_h = past ? img2.valid_h[i] : view.valid_h;
     view.valid_w = past ? img2.valid_w[i] : view.valid_w;
     view.composite_bg = past ? ((img2.mask_composite_bits >> i) & 1u) != 0u : view.composite_bg;
+    view.bg_rgb[0] = past ? img2.bg_rgb[i][0] : view.bg_rgb[0];
+    view.bg_rgb[1] = past ? img2.bg_rgb[i][1] : view.bg_rgb[1];
+    view.bg_rgb[2] = past ? img2.bg_rgb[i][2] : view.bg_rgb[2];
   }
   return view;
 }
@@ -156,7 +160,7 @@ __global__ void __launch_bounds__(kLossThreads) fusedssimCUDA(int H, int W, int 
   for (int c = first_channel; c < CH; c += channel_groups) {
     const uint8_t* target = view.img2 + c * H * W + y_begin * W + x;
     const uint8_t* mask_ptr = use_mask_comp ? (view.fg_mask + y_begin * W + x) : nullptr;
-    const float bg_c = c < 3 ? img2.bg_color[c] : 0.0f;
+    const float bg_c = c < 3 ? view.bg_rgb[c] : 0.0f;
     constexpr int MEAN1 = 0, SQUARES1 = 1, MEAN2 = 2, SQUARES2 = 3, CROSS = 4;
     constexpr int kMoments = CROSS + 1, kDerivatives = 3;
     float moment_sums[kMoments][2] = {}, filtered_sums[kDerivatives][2] = {};
@@ -288,18 +292,20 @@ struct LossArgs {
 template <int TARGETS>
 Targets<TARGETS> img2Of(const uint8_t* const* img2, const uint8_t* const* fg_masks,
                         const int* valid_heights, const int* valid_widths,
-                        uint32_t mask_composite_bits, const float* bg_color_host,
-                        int H, int W, int views) {
+                        uint32_t mask_composite_bits, const float* bg_colors_per_view,
+                        const float* bg_color_default, int H, int W, int views) {
   Targets<TARGETS> result{};
   result.mask_composite_bits = mask_composite_bits;
-  for (int c = 0; c < 3; ++c)
-    result.bg_color[c] = bg_color_host != nullptr ? bg_color_host[c] : 0.0f;
   for (int i = 0; i < TARGETS; ++i) {
     const int src = i < views ? i : 0;
     result.per_view[i] = img2[src];
     result.fg_mask[i] = fg_masks != nullptr ? fg_masks[src] : nullptr;
     result.valid_h[i] = (valid_heights != nullptr && valid_heights[src] > 0) ? valid_heights[src] : H;
     result.valid_w[i] = (valid_widths != nullptr && valid_widths[src] > 0) ? valid_widths[src] : W;
+    const bool has_pv = bg_colors_per_view != nullptr && bg_colors_per_view[src * 3] >= 0.0f;
+    for (int c = 0; c < 3; ++c)
+      result.bg_rgb[i][c] = has_pv ? bg_colors_per_view[src * 3 + c]
+                                   : (bg_color_default != nullptr ? bg_color_default[c] : 0.0f);
   }
   return result;
 }
@@ -308,10 +314,12 @@ template <int TARGETS>
 void recordImageLossGradient(launch_graph::Record& record, const LaunchConfig& launch, const LossArgs& a,
                  const uint8_t* const* img2, const uint8_t* const* fg_masks,
                  const int* valid_heights, const int* valid_widths,
-                 uint32_t mask_composite_bits, const float* bg_color_host, int views) {
+                 uint32_t mask_composite_bits, const float* bg_colors_per_view,
+                 const float* bg_color_default, int views) {
   launch_graph::describe(record, &fusedssimCUDA<TARGETS>, launch.grid, lossBlock(), 0u,
             a.H, a.W, a.CH, launch.strip_rows, a.C1, a.C2, a.img1,
-            img2Of<TARGETS>(img2, fg_masks, valid_heights, valid_widths, mask_composite_bits, bg_color_host, a.H, a.W, views),
+            img2Of<TARGETS>(img2, fg_masks, valid_heights, valid_widths, mask_composite_bits,
+                            bg_colors_per_view, bg_color_default, a.H, a.W, views),
             a.dL_dpx2, a.lambda_l1, a.lambda_dssim, a.lambda_l2, a.gradient_scale, launch.channel_groups, launch.strips_x);
 }
 
@@ -325,7 +333,7 @@ int targetSlots(int views) {
 
 void recordLoss(launch_graph::Record& record, const __half2* pixels, const uint8_t* const* targets,
                 const uint8_t* const* fg_masks, const int* valid_heights, const int* valid_widths,
-                uint32_t mask_composite_bits, const float* bg_color_host,
+                uint32_t mask_composite_bits, const float* bg_colors_per_view, const float* bg_color_default,
                 __half2* gradient, int views, int channels, int height, int width,
                 float C1, float C2, float lambda_l1, float lambda_dssim, float lambda_l2) {
   const float gradient_scale = static_cast<float>(views) * pixelGradientScale(height * width);
@@ -334,7 +342,7 @@ void recordLoss(launch_graph::Record& record, const __half2* pixels, const uint8
   const auto launch = launchConfig(views, channels, height, width);
   dispatchBatch<2>(targetSlots(views), [&](auto count) {
     recordImageLossGradient<count.value>(record, launch, args, targets, fg_masks, valid_heights, valid_widths,
-                                         mask_composite_bits, bg_color_host, views);
+                                         mask_composite_bits, bg_colors_per_view, bg_color_default, views);
   });
 }
 

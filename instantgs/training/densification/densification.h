@@ -76,6 +76,8 @@ struct DensityPlan {
 
 void densifyAndPruneGaussians(TrainingStorage& storage, bool probes, const DensitySettings& settings,
     const CompiledDensityEvent& event);
+int64_t pruneGaussiansByMask(TrainingStorage& storage, const at::Tensor& keep_mask, int sh_degree,
+    bool retain_structure, bool retain_densification, int64_t iteration);
 }
 
 void loadDensityEventKernels(const DensityEventKinds& events, const LoadScratch& scratch);

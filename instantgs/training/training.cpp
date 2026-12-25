@@ -1,6 +1,7 @@
 #include "training/training.h"
 #include <ATen/ops/empty.h>
 #include <ATen/ops/zeros.h>
+#include <ATen/ops/zeros_like.h>
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -28,15 +29,17 @@ struct TrainingPixelLayout {
 };
 
 TrainingPixels makeTrainingPixelViews(
-    const at::Tensor& color, const at::Tensor& gradient, const TrainingPixelLayout& layout)
+    const at::Tensor& color, const at::Tensor& transformed, const at::Tensor& gradient,
+    const TrainingPixelLayout& layout)
 {
   const auto& [shape, size] = layout;
   const auto batch = shape[0];
   const auto packed_view = [&](const at::Tensor& pixels) { return pixels.slice(0, 0, size).view(shape); };
   const auto raster_view = [batch](const at::Tensor& packed) { return batch == 1 ? packed.select(0, 0) : packed; };
   auto color_px2 = packed_view(color);
+  auto transformed_px2 = transformed.numel() >= size ? packed_view(transformed) : at::Tensor{};
   auto derivative = packed_view(gradient);
-  return {raster_view(color_px2), color_px2, raster_view(derivative), derivative};
+  return {raster_view(color_px2), color_px2, transformed_px2, raster_view(derivative), derivative};
 }
 
 RasterBuffers::RasterBuffers(const at::TensorOptions& options)
@@ -44,11 +47,16 @@ RasterBuffers::RasterBuffers(const at::TensorOptions& options)
       projected_grads(at::empty({0}, options.dtype(at::kFloat))),
       cov_buffer(at::empty({0}, options.dtype(at::kFloat))),
       flow_buffer(at::empty({0}, options.dtype(at::kFloat))),
+      aux_pix_buffer(at::empty({0}, options.dtype(at::kFloat))),
+      aux_bucket_buffer(at::empty({0}, options.dtype(at::kFloat))),
+      bg_f32_buffer(at::empty({0}, options.dtype(at::kFloat))),
       color(at::empty({0}, options.dtype(at::kHalf))),
-      gradient(at::empty({0}, options.dtype(at::kHalf))) {}
+      transformed(at::empty({0}, options.dtype(at::kHalf))),
+      gradient(at::empty({0}, options.dtype(at::kHalf))),
+      lpips_nchw(at::empty({0}, options.dtype(at::kHalf))) {}
 
 void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics,
-    bool depth_supervision, bool flow_supervision)
+    bool depth_supervision, bool flow_supervision, bool color_transform, bool bg_grid)
 {
   std::set<DrawShape> shapes;
   for (const auto& draw : draws) {
@@ -57,9 +65,10 @@ void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussi
     shapes.insert({1, height, width});
   }
   int max_batch = 1;
-  int64_t image_state_bytes = 0, pixel_elements = 0;
+  int64_t image_state_bytes = 0, pixel_elements = 0, max_hw = 0;
   for (const auto& [batch, height, width] : shapes) {
     max_batch = std::max(max_batch, batch);
+    max_hw = std::max(max_hw, static_cast<int64_t>(height) * width);
     image_state_bytes = std::max(image_state_bytes,
         static_cast<int64_t>(CudaRasterizer::requiredImageStateBytes(batch, height, width)));
     pixel_elements = std::max(pixel_elements, TrainingPixelLayout(batch, height, width).size);
@@ -75,9 +84,13 @@ void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussi
     ReserveStateBufferCUDA(cov_buffer, kCov2DDepthFloats * max_splats, "covariance and depth");
   if (flow_supervision)
     ReserveStateBufferCUDA(flow_buffer, 2 * max_splats, "projected flows");
+  if (bg_grid)
+    ReserveStateBufferCUDA(bg_f32_buffer, static_cast<int64_t>(max_batch) * 3 * max_hw, "bg grid output");
   for (auto* pixels : {&color, &gradient})
     if (pixels->numel() < pixel_elements)
       *pixels = pixels->new_empty({pixel_elements});
+  if (color_transform && transformed.numel() < pixel_elements)
+    transformed = transformed.new_empty({pixel_elements});
 }
 
 const TrainingPixels& RasterBuffers::pixels(const DrawShape& shape)
@@ -85,7 +98,7 @@ const TrainingPixels& RasterBuffers::pixels(const DrawShape& shape)
   auto found = views.find(shape);
   if (found == views.end()) {
     const auto& [batch, height, width] = shape;
-    found = views.emplace(shape, makeTrainingPixelViews(color, gradient, {batch, height, width})).first;
+    found = views.emplace(shape, makeTrainingPixelViews(color, transformed, gradient, {batch, height, width})).first;
   }
   return found->second;
 }
@@ -190,7 +203,7 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
       scene_args{parameters.xyz, parameters.opacity, parameters.scaling, parameters.rotation, parameters.dc,
                  parameters.sh_rest, inputs.background, inputs.compact_box_mult, buffers.geom,
                  buffers.binning, buffers.img, buffers.sample, buffers.projected_grads, buffers.cov_buffer,
-                 buffers.flow_buffer,
+                 buffers.flow_buffer, buffers.aux_pix_buffer, buffers.aux_bucket_buffer, buffers.bg_f32_buffer,
                  gaussians.model.temporal.t_center, gaussians.model.temporal.t_scale, gaussians.model.temporal.motions,
                  gaussians.model.temporal.t_center_m1, gaussians.model.temporal.t_center_v2,
                  gaussians.model.temporal.t_scale_m1, gaussians.model.temporal.t_scale_v2,
@@ -212,6 +225,81 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
 {
   TORCH_CHECK(inputs.background.is_contiguous(), "background must be contiguous, got strides ",
               inputs.background.strides());
+  const auto fopts = inputs.background.options().dtype(at::kFloat);
+  // Initialize optional ColorTransform (CameraColorTransform / BilateralGrid)
+  if (storage.color_tf_mode > 0 && storage.num_color_cameras > 0) {
+    scene_args.color_tf_mode = storage.color_tf_mode;
+    scene_args.num_color_cameras = storage.num_color_cameras;
+    scene_args.color_tf_grid_w = storage.color_tf_grid_w;
+    scene_args.color_tf_grid_y = storage.color_tf_grid_y;
+    scene_args.color_tf_grid_x = storage.color_tf_grid_x;
+    scene_args.color_tf_use_alpha = storage.color_tf_use_alpha;
+    scene_args.color_tf_lr = static_cast<float>(storage.color_tf_lr);
+    scene_args.color_tf_tv_weight = static_cast<float>(storage.color_tf_tv_weight);
+    if (storage.color_tf_mode == 2) {
+      const std::array<int64_t, 5> shp{storage.num_color_cameras, 12, storage.color_tf_grid_w,
+                                       storage.color_tf_grid_y, storage.color_tf_grid_x};
+      if (storage.init_color_tf_params.defined() && storage.init_color_tf_params.numel() > 0) {
+        scene_args.color_tf_params = storage.init_color_tf_params.to(fopts).contiguous().clone();
+      } else {
+        auto g = at::zeros(shp, fopts);
+        g.select(1, 0).fill_(1.0f);
+        g.select(1, 5).fill_(1.0f);
+        g.select(1, 10).fill_(1.0f);
+        scene_args.color_tf_params = g;
+      }
+    } else {
+      if (storage.init_color_tf_params.defined() && storage.init_color_tf_params.numel() > 0)
+        scene_args.color_tf_params = storage.init_color_tf_params.to(fopts).contiguous().clone();
+      else
+        scene_args.color_tf_params = at::zeros({storage.num_color_cameras, 12}, fopts);
+    }
+    scene_args.color_tf_grad = at::zeros_like(scene_args.color_tf_params);
+    scene_args.color_tf_m1 = at::zeros_like(scene_args.color_tf_params);
+    scene_args.color_tf_v2 = at::zeros_like(scene_args.color_tf_params);
+  }
+  // Initialize optional Background BilateralGrid (bg_grid)
+  if (storage.bg_grid_enabled && storage.num_color_cameras > 0) {
+    scene_args.bg_grid_enabled = true;
+    scene_args.num_color_cameras = storage.num_color_cameras;
+    scene_args.bg_grid_w = storage.bg_grid_w;
+    scene_args.bg_grid_y = storage.bg_grid_y;
+    scene_args.bg_grid_x = storage.bg_grid_x;
+    scene_args.bg_grid_lr = static_cast<float>(storage.bg_grid_lr);
+    scene_args.bg_grid_tv_weight = static_cast<float>(storage.bg_grid_tv_weight);
+    const std::array<int64_t, 5> shp{storage.num_color_cameras, 12, storage.bg_grid_w,
+                                     storage.bg_grid_y, storage.bg_grid_x};
+    if (storage.init_bg_grid_params.defined() && storage.init_bg_grid_params.numel() > 0) {
+      scene_args.bg_grid_params = storage.init_bg_grid_params.to(fopts).contiguous().clone();
+    } else {
+      auto g = at::zeros(shp, fopts);
+      g.select(1, 0).fill_(1.0f);
+      g.select(1, 5).fill_(1.0f);
+      g.select(1, 10).fill_(1.0f);
+      scene_args.bg_grid_params = g;
+    }
+    scene_args.bg_grid_grad = at::zeros_like(scene_args.bg_grid_params);
+    scene_args.bg_grid_m1 = at::zeros_like(scene_args.bg_grid_params);
+    scene_args.bg_grid_v2 = at::zeros_like(scene_args.bg_grid_params);
+  }
+  // Initialize optional 6-DoF Camera Pose optimization (train_camera=true)
+  if (storage.num_pose_cameras > 0 && storage.init_pose_R0.defined() && storage.init_pose_R0.numel() > 0) {
+    scene_args.num_pose_cameras = storage.num_pose_cameras;
+    scene_args.pose_R0 = storage.init_pose_R0.to(fopts).contiguous();
+    scene_args.pose_T0 = storage.init_pose_T0.to(fopts).contiguous();
+    scene_args.view_to_pose_cam = storage.view_to_pose_cam.to(fopts.dtype(at::kInt)).contiguous();
+    scene_args.delta_rot = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.delta_rot_m1 = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.delta_rot_v2 = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.delta_trans = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.delta_trans_m1 = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.delta_trans_v2 = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.pose_grad = at::zeros({storage.num_pose_cameras, 12}, fopts);
+    scene_args.cam_rot_lr = static_cast<float>(storage.cam_rot_lr);
+    scene_args.cam_trans_lr = static_cast<float>(storage.cam_trans_lr);
+    scene_args.cam_rot_reg = static_cast<float>(storage.cam_rot_reg);
+    scene_args.cam_trans_reg = static_cast<float>(storage.cam_trans_reg);
+  }
   SetPairOverflowReplayEnabledCUDA(execution, true);
 }
 
@@ -256,8 +344,13 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     arguments.tile_caches.push_back(tiles[index]);
     const auto& viewpoint_cam = draws.selected_cameras.at(camera);
     if (view_count == 1) {
-      arguments.viewmatrix = viewpoint_cam.world_view_transform;
-      arguments.campos = viewpoint_cam.camera_center;
+      if (scene_args.num_pose_cameras > 0 && draws.stacked_transforms.first.defined()) {
+        arguments.viewmatrix = draws.stacked_transforms.first.select(0, viewpoint_cam.uid);
+        arguments.campos = draws.stacked_transforms.second.select(0, viewpoint_cam.uid);
+      } else {
+        arguments.viewmatrix = viewpoint_cam.world_view_transform;
+        arguments.campos = viewpoint_cam.camera_center;
+      }
     } else {
       arguments.image_indices.push_back(viewpoint_cam.uid);
     }
@@ -269,10 +362,16 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     arguments.valid_heights.push_back(viewpoint_cam.valid_height > 0 ? viewpoint_cam.valid_height : height);
     arguments.valid_widths.push_back(viewpoint_cam.valid_width > 0 ? viewpoint_cam.valid_width : width);
     arguments.bg_images.push_back(viewpoint_cam.bg_image);
+    arguments.bg_trusted_masks.push_back(viewpoint_cam.bg_trusted_mask);
     arguments.fg_masks.push_back(viewpoint_cam.fg_mask);
     arguments.depth_images.push_back(viewpoint_cam.depth_image);
     arguments.flow_images.push_back(viewpoint_cam.flow_image);
     arguments.time_camera_ids.push_back(viewpoint_cam.time_camera_id);
+    arguments.color_camera_ids.push_back(viewpoint_cam.color_camera_id);
+    arguments.pose_camera_ids.push_back(viewpoint_cam.pose_camera_id);
+    arguments.bg_colors.push_back(viewpoint_cam.bg_color[0]);
+    arguments.bg_colors.push_back(viewpoint_cam.bg_color[1]);
+    arguments.bg_colors.push_back(viewpoint_cam.bg_color[2]);
     if (viewpoint_cam.use_mask_composite && viewpoint_cam.fg_mask.defined() && viewpoint_cam.fg_mask.numel() > 0)
       arguments.mask_composite_bits |= (1u << (targets.size()));
     targets.push_back(viewpoint_cam.target);
@@ -359,29 +458,40 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
       std::move(inputs.batches), std::move(inputs.cameras), std::move(inputs.stacked), settings);
   const auto device = c10::cuda::current_device();
   bool has_spatial_bg = false;
+  bool has_per_view_bg = false;
   bool has_depth = false;
   bool has_flow = false;
   for (const auto& cam : draws.selected_cameras) {
     if (cam.bg_image.defined() && cam.bg_image.numel() > 0)
       has_spatial_bg = true;
+    if (cam.bg_color[0] >= 0.0f)
+      has_per_view_bg = true;
     if (cam.depth_image.defined() && cam.depth_image.numel() > 0)
       has_depth = true;
     if (cam.flow_image.defined() && cam.flow_image.numel() > 0)
       has_flow = true;
   }
-  CudaRasterizer::setRenderBackground(device, r, g, b, has_spatial_bg);
+  CudaRasterizer::setRenderBackground(device, r, g, b, has_spatial_bg || has_per_view_bg);
   CudaRasterizer::prepareTrainingRoutes(device, draws.variants);
   TORCH_CHECK(statisticsWindowsFit(draws, density_plan), "statistics window must be below 65536 views, got more");
   constexpr double kEmaResidualBudget = 256.0;
   auto tail = std::make_shared<EmaSchedule>(ema_decay, density_plan.window_steps, kEmaResidualBudget);
   gaussians.adam.invalidateGaussians();
   auto training_state = std::make_shared<TrainingState>(inputs, gaussians, std::move(tail));
+  training_state->scene_args.use_spatial_bg = has_spatial_bg;
+  if (training_state->scene_args.num_pose_cameras > 0) {
+    training_state->scene_args.stacked_views = draws.stacked_transforms.first;
+    training_state->scene_args.stacked_centers = draws.stacked_transforms.second;
+  }
   const auto structure_camera_groups = groupStructureCameras(draws.camera_draws, draws.selected_cameras, settings);
   auto layout = cameraTileLayout(draws.selected_cameras);
   training_state->tile_orders.assign(layout.tiles.size(), TileOrderState{});
   training_state->optimizer.registerSh(training_state->sh_adam, gaussians.live, training_state->adam);
   releaseParameterScratch(gaussians.storage);
-  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0, has_depth, has_flow);
+  const bool has_color_tf = training_state->scene_args.color_tf_mode > 0;
+  const bool has_bg_grid = training_state->scene_args.bg_grid_enabled && has_spatial_bg;
+  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0,
+      has_depth, has_flow, has_color_tf, has_bg_grid);
   prewarmTrainingKernels(draws, density_plan, gaussians.probes);
   const auto cache = timedStructureTensors(structure_camera_groups, training_state->structure_tensor_time_sec);
   training_state->prepareCameraBatches(layout, draws, cache, density_plan, inputs.seed);

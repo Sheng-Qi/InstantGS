@@ -66,6 +66,9 @@ __host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P
 struct SpatialBg
 {
 	const uint8_t* ptr[kMaxBatchViews] = {};
+	const float* bg_f32[kMaxBatchViews] = {};
+	float solid_rgb[kMaxBatchViews][3] = {};
+	bool use_solid[kMaxBatchViews] = {};
 };
 
 struct DepthSupervision
@@ -122,6 +125,9 @@ struct Temporal4DArgs
 	int time_camera_ids[kMaxBatchViews] = {-1, -1, -1, -1, -1, -1, -1, -1};
 	float delta_time_lr = 0.0f;
 	float time_reg_weight = 1e-4f;
+	// Optional per-camera learnable 6-DoF pose gradient accumulation (train_camera=true)
+	float* pose_grad = nullptr;   // [num_pose_cameras, 12]: 9 for dL/dR_w2c (row-major), 3 for dL/dt_w2c
+	int pose_camera_ids[kMaxBatchViews] = {-1, -1, -1, -1, -1, -1, -1, -1};
 	float t_center_lr = 0.0f;
 	float t_scale_lr = 0.0f;
 	float motion_lr = 0.0f;
@@ -254,7 +260,8 @@ namespace CudaRasterizer
 			const __half2* out_color, const uint32_t* dL_dpixels_px2, float* dL_dmean2D_conic_color,
 			float* dL_dmean2D_abs, float* dL_dopacity, float* dL_ddepth, float2* dL_dflows2d,
 			float* freq_cov2D_depth, const float* depth_cov2D_depth, const float2* flows2d,
-			const DepthSupervision& depth_sup, const FlowSupervision& flow_sup, int pair_slot,
+			const DepthSupervision& depth_sup, const FlowSupervision& flow_sup, float* aux_pix_scratch,
+			float* aux_bucket_scratch, int pair_slot,
 			const ShAdamState& sh, const AdamStep& step, const Temporal4DArgs& temporal,
 			uint32_t freq_transmittance_gate, int device, cudaStream_t stream, launch_graph::List* record);
 
@@ -273,6 +280,11 @@ namespace CudaRasterizer
 		static void forwardRenderFlow(const ResizeBuffers& buffers, const Cameras& cams,
 			const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_flow,
 			float2* flows2d, int device, cudaStream_t stream);
+
+		static void forwardRenderAll(const ResizeBuffers& buffers, const Cameras& cams,
+			const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_alpha,
+			float* out_depth, float* out_flow, float* cov2D_depth, float2* flows2d,
+			int device, cudaStream_t stream);
 
 		// Draws once and returns its pair slot (-1: none); a slot that renderOverflowed reports needs forwardRender.
 		static int forwardRenderDeferred(const ResizeBuffers& buffers, const Cameras& cams, const GaussianInputs& scene,

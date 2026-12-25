@@ -86,12 +86,33 @@ void bindTrainingStorage(py::module_& gaussian_model)
     auto opt_int = [&](const char* name, int fallback) {
       return py::hasattr(opt, name) ? opt.attr(name).cast<int>() : fallback;
     };
+    auto opt_bool = [&](const char* name, bool fallback) {
+      return py::hasattr(opt, name) ? opt.attr(name).cast<bool>() : fallback;
+    };
+    auto opt_tensor = [&](const char* name) {
+      if (!py::hasattr(opt, name))
+        return at::Tensor{};
+      py::object obj = opt.attr(name);
+      return obj.is_none() ? at::Tensor{} : obj.cast<at::Tensor>();
+    };
     const StorageSettings settings{opt.attr("probe_split_ratio_threshold").cast<double>(),
         opt.attr("adam_beta1").cast<double>(), opt.attr("adam_beta2").cast<double>(), opt.attr("adam_eps").cast<double>(),
         opt.attr("feature_lr").cast<double>(), opt.attr("feature_rest_lr").cast<double>(), opt.attr("opacity_lr").cast<double>(),
         opt_double("t_center_lr", 0.0), opt_double("t_scale_lr", 0.0), opt_double("motion_lr", 0.0),
         opt_double("t_scale_min", -1e9), opt_double("t_scale_weight", 0.0), opt_double("reg_opacity_weight", 0.0),
-        opt_double("delta_time_lr", 0.0), opt_double("time_reg_weight", 1e-4), opt_int("num_time_cameras", 0)};
+        opt_double("delta_time_lr", 0.0), opt_double("time_reg_weight", 1e-4), opt_int("num_time_cameras", 0),
+        opt_int("color_tf_mode", 0), opt_int("num_color_cameras", 0),
+        opt_int("color_tf_grid_w", 8), opt_int("color_tf_grid_y", 16), opt_int("color_tf_grid_x", 16),
+        opt_double("color_tf_lr", 0.0), opt_double("color_tf_tv_weight", 1.0), opt_bool("color_tf_use_alpha", true),
+        opt_tensor("init_color_tf_params"),
+        opt_bool("bg_grid_enabled", false),
+        opt_int("bg_grid_w", 8), opt_int("bg_grid_y", 16), opt_int("bg_grid_x", 16),
+        opt_double("bg_grid_lr", 0.0), opt_double("bg_grid_tv_weight", 1.0),
+        opt_tensor("init_bg_grid_params"),
+        opt_int("num_pose_cameras", 0),
+        opt_double("cam_rot_lr", 0.0), opt_double("cam_trans_lr", 0.0),
+        opt_double("cam_rot_reg", 1e-4), opt_double("cam_trans_reg", 1e-4),
+        opt_tensor("init_pose_R0"), opt_tensor("init_pose_T0"), opt_tensor("view_to_pose_cam")};
     return createTrainingStorage(model, settings, {.structure = structure, .densification = densification},
                                  capacity, xyz_lr, scaling_lr, rotation_lr);
   }, py::arg("model"), py::arg("opt"), py::kw_only(), py::arg("structure"), py::arg("densification"),
@@ -107,9 +128,17 @@ void bindTrainingState(py::module_& raster)
     .def_static("prepare", &prepare)
     .def_property_readonly("state_buffer_bytes", [](const TrainingState&) { return StateBufferBytesCUDA(); })
     .def_property_readonly("delta_time", [](const TrainingState& state) { return state.scene_args.delta_time; })
+    .def_property_readonly("color_tf_params", [](const TrainingState& state) { return state.scene_args.color_tf_params; })
+    .def_property_readonly("bg_grid_params", [](const TrainingState& state) { return state.scene_args.bg_grid_params; })
+    .def_property_readonly("delta_rot", [](const TrainingState& state) { return state.scene_args.delta_rot; })
+    .def_property_readonly("delta_trans", [](const TrainingState& state) { return state.scene_args.delta_trans; })
     .def_readonly("structure_tensor_time_sec", &TrainingState::structure_tensor_time_sec)
     .def("train_step", &TrainingState::train_step, py::arg("iteration"))
+    .def("forward_loss_step", &TrainingState::forward_loss_step, py::arg("iteration"))
+    .def("backward_step", &TrainingState::backward_step, py::arg("iteration"),
+         py::arg("extra_grad_nchw") = std::nullopt)
     .def("densify_and_prune", &TrainingState::densify_and_prune, py::arg("iteration"))
+    .def("prune_mask", &TrainingState::prune_mask, py::arg("keep_mask"), py::arg("iteration"))
     .def("finalize_training", &TrainingState::finalize_training)
     .def("release_buffers", &TrainingState::release_buffers);
 }

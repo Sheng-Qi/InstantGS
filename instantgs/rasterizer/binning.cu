@@ -14,10 +14,19 @@
 
 using pair_capacity::ReadbackSlot;
 
+struct Duplicate4DArgs
+{
+	const float* t_center = nullptr;
+	const float* motions = nullptr;
+	const float* delta_time = nullptr;
+	float timestamps[kMaxBatchViews] = {};
+	int time_camera_ids[kMaxBatchViews] = {-1, -1, -1, -1, -1, -1, -1, -1};
+};
+
 constexpr int kDuplicateThreads = 256;
 template <bool CAMERA_BATCH>
 __global__ void __launch_bounds__(kDuplicateThreads) duplicateWithKeys(int B, const Divisor P,
-	const float compact_box_mult, const float* orig_points, const float* viewmatrix,
+	const float compact_box_mult, const float* orig_points, const Duplicate4DArgs t4d, const float* viewmatrix,
 	const CameraImageIndices image_indices,
 	const Mean2DConicOpacity* means2D_conic_opacity, const uint32_t* offsets, uint64_t* point_list_keys_ids_unsorted,
 	dim3 grid, const float2 last_pixel, int packed_begin_bit, int packed_end_bit, const float depth_scale)
@@ -35,7 +44,18 @@ __global__ void __launch_bounds__(kDuplicateThreads) duplicateWithKeys(int B, co
 	const uint32_t tile_base = camera * (uint32_t)(grid.x * grid.y);
 	const int idx = (int)(splat - camera * P.d);
 	const float* const point = orig_points + 3 * idx;
-	const float3 p_orig = {point[0], point[1], point[2]};
+	float3 p_orig = {point[0], point[1], point[2]};
+	if (t4d.t_center != nullptr && t4d.motions != nullptr)
+	{
+		const int tcam = t4d.time_camera_ids[camera];
+		const float ts = t4d.timestamps[camera]
+			+ (t4d.delta_time != nullptr && tcam >= 0 ? t4d.delta_time[tcam] : 0.0f);
+		const float dt = ts - t4d.t_center[idx];
+		const float* const vel = t4d.motions + 3 * idx;
+		p_orig.x = fmaf(dt, vel[0], p_orig.x);
+		p_orig.y = fmaf(dt, vel[1], p_orig.y);
+		p_orig.z = fmaf(dt, vel[2], p_orig.z);
+	}
 	const float depth = transformPoint4x3Z(p_orig,
 		CAMERA_BATCH ? viewmatrix + image_indices.index[camera] * 16 : viewmatrix);
 	const Mean2DConicOpacity mean2D_conic_opacity = means2D_conic_opacity[splat];
@@ -543,10 +563,21 @@ void CudaRasterizer::duplicatePairs(const Rasterizer::GaussianInputs& scene, con
 	int packed_begin_bit, int packed_end_bit, cudaStream_t stream)
 {
 	const int B = cams.B;
+	Duplicate4DArgs t4d{};
+	t4d.t_center = scene.t_center;
+	t4d.motions = scene.motions;
+	t4d.delta_time = cams.delta_time;
+	for (int v = 0; v < B && v < kMaxBatchViews; ++v)
+	{
+		if (cams.timestamps != nullptr)
+			t4d.timestamps[v] = cams.timestamps[v];
+		if (cams.time_camera_ids != nullptr)
+			t4d.time_camera_ids[v] = cams.time_camera_ids[v];
+	}
 	const auto launch = [&](auto batched) {
 		launch_graph::launchKernel(stream, duplicateWithKeys<decltype(batched)::value>,
 			blocksFor(B * scene.P, kDuplicateThreads), kDuplicateThreads, 0, B, divisor(scene.P),
-			scene.compact_box_mult, scene.means3D, cams.viewmatrix, cams.image_indices, geometry.means2D_conic_opacity,
+			scene.compact_box_mult, scene.means3D, t4d, cams.viewmatrix, cams.image_indices, geometry.means2D_conic_opacity,
 			geometry.point_offsets, binning.point_list_keys_ids_unsorted, grid,
 			lastPixelCentre(image.width, image.height), packed_begin_bit, packed_end_bit, cams.depth_scale);
 	};

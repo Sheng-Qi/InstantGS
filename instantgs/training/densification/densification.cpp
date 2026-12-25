@@ -844,5 +844,20 @@ void densifyAndPruneGaussians(TrainingStorage& storage, bool probes, const Densi
 	}
 }
 
+int64_t pruneGaussiansByMask(TrainingStorage& storage, const at::Tensor& keep_mask, int sh_degree,
+		bool retain_structure, bool retain_densification, int64_t iteration)
+{
+	TORCH_CHECK(keep_mask.is_cuda() && keep_mask.scalar_type() == at::kBool && keep_mask.dim() == 1
+			&& keep_mask.size(0) == storage.gaussian_count,
+			"keep_mask must be a 1D CUDA bool tensor of length ", storage.gaussian_count);
+	const auto prune_mask = keep_mask.logical_not().contiguous();
+	const RetainedStatistics retain{.structure = retain_structure && storage.tensors[kFreqStats].defined()
+			&& storage.tensors[kFreqStats].numel() > 0,
+			.densification = retain_densification && storage.tensors[kDensity].defined()
+			&& storage.tensors[kDensity].numel() > 0};
+	gatherMortonOrderedGaussians(storage, retain, shRestCoefficients(sh_degree), prune_mask, false, iteration);
+	return storage.gaussian_count;
+}
+
 
 }

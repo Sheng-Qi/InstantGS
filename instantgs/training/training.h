@@ -24,7 +24,7 @@ struct CompiledSchedule {
 struct TrainingPixels {
   // Raster views of color and gradient omit the batch axis for one camera.
   // Their packed aliases retain it for the loss.
-  at::Tensor color, color_px2, gradient, gradient_px2;
+  at::Tensor color, color_px2, transformed_px2, gradient, gradient_px2;
 };
 
 struct TileOrderState {
@@ -73,10 +73,12 @@ struct TrainingInputs {
 struct RasterBuffers : ForwardScratch {
   explicit RasterBuffers(const at::TensorOptions& options);
   void reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics,
-      bool depth_supervision = false, bool flow_supervision = false);
+      bool depth_supervision = false, bool flow_supervision = false, bool color_transform = false,
+      bool bg_grid = false);
   const TrainingPixels& pixels(const DrawShape& shape);
 
-  at::Tensor projected_grads, cov_buffer, flow_buffer, color, gradient;
+  at::Tensor projected_grads, cov_buffer, flow_buffer, aux_pix_buffer, aux_bucket_buffer, bg_f32_buffer;
+  at::Tensor color, transformed, gradient, lpips_nchw;
   std::map<DrawShape, TrainingPixels> views;
 };
 
@@ -90,9 +92,14 @@ struct TrainingState {
   TrainingState& operator=(const TrainingState&) = delete;
 
   void train_step(size_t iteration);
+  at::Tensor forward_loss_step(size_t iteration);
+  void backward_step(size_t iteration, const std::optional<at::Tensor>& extra_grad_nchw = std::nullopt);
   void densify_and_prune(size_t iteration);
+  int64_t prune_mask(const at::Tensor& keep_mask, size_t iteration);
   void finalize_training();
   void release_buffers();
+  std::optional<TrainingForwardResult> pending_split_render;
+  TrainingCall* pending_split_call = nullptr;
 
   RasterBuffers buffers;
   std::shared_ptr<TrainingStorage> storage_owner;

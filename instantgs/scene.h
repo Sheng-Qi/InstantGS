@@ -23,11 +23,15 @@ struct Camera {
   int valid_width = -1;
   float timestamp = 0.0f;
   at::Tensor bg_image;
+  at::Tensor bg_trusted_mask;
   at::Tensor fg_mask;
   bool use_mask_composite = false;
   at::Tensor depth_image;
   at::Tensor flow_image;
   int time_camera_id = -1;
+  int color_camera_id = -1;
+  int pose_camera_id = -1;
+  std::array<float, 3> bg_color = {-1.0f, -1.0f, -1.0f};
 };
 
 struct ForwardSettings {

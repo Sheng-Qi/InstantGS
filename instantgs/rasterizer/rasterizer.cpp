@@ -551,7 +551,7 @@ void CudaRasterizer::Rasterizer::backward(const Cameras& cams, const GaussianInp
 	const __half2* out_color, const uint32_t* dL_dpixels_px2, float* dL_dmean2D_conic_color, float* dL_dmean2D_abs,
 	float* dL_dopacity, float* dL_ddepth, float2* dL_dflows2d, float* freq_cov2D_depth,
 	const float* depth_cov2D_depth, const float2* flows2d, const DepthSupervision& depth_sup,
-	const FlowSupervision& flow_sup, const int pair_slot,
+	const FlowSupervision& flow_sup, float* aux_pix_scratch, float* aux_bucket_scratch, const int pair_slot,
 	const ShAdamState& sh, const AdamStep& step, const Temporal4DArgs& temporal,
 	uint32_t freq_transmittance_gate, int device, cudaStream_t stream, launch_graph::List* record)
 {
@@ -590,8 +590,10 @@ void CudaRasterizer::Rasterizer::backward(const Cameras& cams, const GaussianInp
 		|| (flow_sup.enabled() && flows2d != nullptr && dL_dflows2d != nullptr))
 	{
 		BACKWARD::auxLossAndBackward(B, image.width, image.height, imgState.ranges, binningState.point_list,
-			geomState.means2D_conic_opacity, depth_cov2D_depth, flows2d, imgState.max_contrib,
-			depth_sup, flow_sup, (Mean2DConicColorGrad*)dL_dmean2D_conic_color, (float2*)dL_dmean2D_abs,
+			buckets, imgState.bucket_offsets, sampleState.bucket_to_tile,
+			geomState.means2D_conic_opacity, depth_cov2D_depth, flows2d, imgState.n_contrib, imgState.max_contrib,
+			depth_sup, flow_sup, aux_pix_scratch, aux_bucket_scratch,
+			(Mean2DConicColorGrad*)dL_dmean2D_conic_color, (float2*)dL_dmean2D_abs,
 			dL_dopacity, dL_ddepth, dL_dflows2d, stream, record);
 	}
 
@@ -698,6 +700,31 @@ void CudaRasterizer::Rasterizer::forwardRenderFlow(const ResizeBuffers& buffers,
 		image_cursor, CudaRasterizer::contributorWords(1, image.width, image.height), total_tiles, true);
 	FORWARD::renderFlow(image.width, image.height, imgState.ranges, binningState.point_list,
 		geomState.means2D_conic_opacity, flows2d, out_flow, stream);
+}
+
+void CudaRasterizer::Rasterizer::forwardRenderAll(const ResizeBuffers& buffers, const Cameras& cams,
+	const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_alpha,
+	float* out_depth, float* out_flow, float* cov2D_depth, float2* flows2d,
+	int device, cudaStream_t stream)
+{
+	const auto& route = selectRenderRoute(device);
+	auto run_once = [&]() {
+		return forwardImpl<1, FORWARD::Variant::kRenderFP16>(buffers, cams, scene, image, out_color,
+			cov2D_depth, flows2d, CudaRasterizer::Rasterizer::TileOrder{}, -1, route, stream, nullptr);
+	};
+	auto res = run_once();
+	if (renderOverflowed(res.pair_slot))
+		res = run_once();
+	auto geom_cursor = reinterpret_cast<std::uintptr_t>(buffers.geometry(0));
+	auto binning_cursor = reinterpret_cast<std::uintptr_t>(buffers.binning(0));
+	auto image_cursor = reinterpret_cast<std::uintptr_t>(buffers.image(0));
+	GeometryState geomState = GeometryState::fromChunk(geom_cursor, scene.P);
+	BinningState binningState = BinningState::fromChunk(binning_cursor, res.sort_capacity);
+	const int total_tiles = horizontalTiles(image.width) * verticalTiles(image.height);
+	ImageState imgState = ImageState::fromChunk(
+		image_cursor, CudaRasterizer::contributorWords(1, image.width, image.height), total_tiles, true);
+	FORWARD::renderAux(image.width, image.height, imgState.ranges, binningState.point_list,
+		geomState.means2D_conic_opacity, cov2D_depth, flows2d, out_alpha, out_depth, out_flow, stream);
 }
 
 

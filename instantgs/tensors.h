@@ -28,6 +28,11 @@ std::pair<at::Tensor, at::Tensor> renderForwardWithDepth(const at::Tensor& backg
 std::pair<at::Tensor, at::Tensor> renderForwardWithFlow(const at::Tensor& background,
 	const GaussianParameters& parameters, const Camera& camera, int degree, float compact_box_mult,
 	ForwardScratch& scratch, const at::Tensor& color_out, const at::Tensor& flow_out, float depth_scale);
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> renderForwardAll(const at::Tensor& background,
+	const GaussianParameters& parameters, const Camera& camera, int degree, float compact_box_mult,
+	ForwardScratch& scratch, const at::Tensor& color_out, const at::Tensor& alpha_out,
+	const at::Tensor& depth_out, const at::Tensor& flow_out, float depth_scale);
 }
 
 void ReserveStateBufferCUDA(at::Tensor& buffer, const int64_t n, const char* field);

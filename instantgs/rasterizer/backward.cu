@@ -435,7 +435,10 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 						continue;
 					const TileCamera tile = tileCamera<CAMERA_BATCH>(tile_id, tiles);
 					const uint32_t cam_id = tile.cam;
-					const uint8_t* const bg_img = spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u];
+					const uint32_t cam_slot = CAMERA_BATCH ? cam_id : 0u;
+					const uint8_t* const bg_img = spatial_bg.ptr[cam_slot];
+					const float* const bg_f32 = spatial_bg.bg_f32[cam_slot];
+					const bool use_solid_bg = spatial_bg.use_solid[cam_slot];
 					const uint32_t bg_plane = (uint32_t)W * (uint32_t)H;
 					const uint32_t tile_x = tile.tile_x;
 					const uint32_t tile_y = tile.tile_y;
@@ -556,8 +559,16 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 								__hneg2(prefix_px2));
 							if constexpr (BACKGROUND)
 							{
-								uint32_t bg_word = g_render_background_words[ch];
-								if (bg_img != nullptr && bg_x_ok)
+								uint32_t bg_word = use_solid_bg
+									? half2Bits(__float2half2_rn(spatial_bg.solid_rgb[cam_slot][ch]))
+									: g_render_background_words[ch];
+								if (bg_f32 != nullptr && bg_x_ok)
+								{
+									const float b0 = py0 < H ? bg_f32[ch * bg_plane + (uint32_t)py0 * W + x] : 0.0f;
+									const float b1 = (py0 + 1) < H ? bg_f32[ch * bg_plane + (uint32_t)(py0 + 1) * W + x] : 0.0f;
+									bg_word = half2Bits(__floats2half2_rn(b0, b1));
+								}
+								else if (bg_img != nullptr && bg_x_ok)
 								{
 									const float b0 = py0 < H ? byteToNormalized(bg_img[ch * bg_plane + (uint32_t)py0 * W + x]) : 0.0f;
 									const float b1 = (py0 + 1) < H ? byteToNormalized(bg_img[ch * bg_plane + (uint32_t)(py0 + 1) * W + x]) : 0.0f;
@@ -823,14 +834,38 @@ __device__ __forceinline__ float warpSum32(float v)
 	return v;
 }
 
-template <bool HAS_DEPTH, bool HAS_FLOW, bool ABS_GRAD>
-__global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
+template <bool HAS_DEPTH, bool HAS_FLOW>
+__device__ __forceinline__ int auxPixStride()
+{
+	return 1 + (HAS_DEPTH ? 2 : 0) + (HAS_FLOW ? 4 : 0);
+}
+
+template <bool HAS_DEPTH, bool HAS_FLOW>
+__device__ __forceinline__ int auxBucketStride()
+{
+	return 1 + (HAS_DEPTH ? 1 : 0) + (HAS_FLOW ? 2 : 0);
+}
+
+__device__ __forceinline__ int loadPixelLastContrib(const uint32_t* __restrict__ n_contrib,
+	int cam, int W, int H, int y, int x, bool camera_batch)
+{
+	const uint32_t px2_count = (uint32_t)W * (uint32_t)pixel2Rows(H);
+	const uint32_t state_base = camera_batch ? (uint32_t)cam * 2u * px2_count : 0u;
+	const uint2* const pairs = reinterpret_cast<const uint2*>(n_contrib + state_base);
+	const uint2 words = pairs[(size_t)(y >> 1) * W + x];
+	const uint32_t word = (y & 1) ? words.y : words.x;
+	return (int)(word & kContributorMask);
+}
+
+// Pass 1: Fast n_contrib-bounded exp2Approx forward accumulation + pixel loss grad + bucket boundary snapshots.
+template <bool HAS_DEPTH, bool HAS_FLOW, bool CAMERA_BATCH>
+__global__ void __launch_bounds__(BLOCK_SIZE) auxForwardAndLossCUDA(
 	const int B, const int W, const int H, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
+	const uint2* __restrict__ image_plan, const uint32_t* __restrict__ per_tile_bucket_offset,
 	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const float* __restrict__ cov2D_depth,
-	const float2* __restrict__ flows2d, const uint32_t* __restrict__ max_contrib,
+	const float2* __restrict__ flows2d, const uint32_t* __restrict__ n_contrib, const uint32_t* __restrict__ max_contrib,
 	const __grid_constant__ DepthSupervision depth_sup, const __grid_constant__ FlowSupervision flow_sup,
-	Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, float2* __restrict__ dL_dmean2D_abs,
-	float* __restrict__ dL_dopacity, float* __restrict__ dL_ddepth, float2* __restrict__ dL_dflows2d)
+	float* __restrict__ aux_pix_scratch, float* __restrict__ aux_bucket_scratch)
 {
 	if (pair_overflow::overflowed())
 		return;
@@ -839,22 +874,13 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 	const float* const gt_flow_ptr = HAS_FLOW ? flow_sup.gt_flow[cam] : nullptr;
 	const bool cam_depth = HAS_DEPTH && (gt_depth_ptr != nullptr);
 	const bool cam_flow = HAS_FLOW && (gt_flow_ptr != nullptr);
-	if (!cam_depth && !cam_flow)
-		return;
 
 	auto block = cg::this_thread_block();
 	const uint32_t tid = block.thread_rank();
-	const uint32_t lane = tid & 31u;
 	const uint32_t tile_x = blockIdx.x;
 	const uint32_t tile_y = blockIdx.y;
 	const uint32_t tiles_per_cam = gridDim.x * gridDim.y;
 	const uint32_t tile_id = (uint32_t)cam * tiles_per_cam + tile_y * gridDim.x + tile_x;
-
-	const uint2 range = ranges[tile_id];
-	const int range_len = (int)(range.y - range.x);
-	const int tile_max = min(range_len, (int)max_contrib[tile_id]);
-	if (tile_max <= 0)
-		return;
 
 	const int x = (int)(tile_x * BLOCK_X + (tid % BLOCK_X));
 	const int y = (int)(tile_y * BLOCK_Y + (tid / BLOCK_X));
@@ -864,23 +890,42 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 	const int valid_h_f = flow_sup.valid_h[cam] > 0 ? flow_sup.valid_h[cam] : H;
 	const int valid_w = cam_depth ? valid_w_d : valid_w_f;
 	const int valid_h = cam_depth ? valid_h_d : valid_h_f;
-	const bool inside = (x < valid_w && y < valid_h);
+	const bool inside = (x < valid_w && y < valid_h) && (cam_depth || cam_flow);
+	const int pix_stride = auxPixStride<HAS_DEPTH, HAS_FLOW>();
+	const size_t pix_off = (((size_t)cam * (size_t)H + (size_t)y) * (size_t)W + (size_t)x) * (size_t)pix_stride;
+
+	const uint2 range = ranges[tile_id];
+	const int range_len = (int)(range.y - range.x);
+	const int tile_max = min(range_len, (int)max_contrib[tile_id]);
+	if (tile_max <= 0 || (!cam_depth && !cam_flow))
+	{
+		if (x < W && y < H)
+		{
+			#pragma unroll
+			for (int k = 0; k < auxPixStride<HAS_DEPTH, HAS_FLOW>(); ++k)
+				aux_pix_scratch[pix_off + k] = 0.0f;
+		}
+		return;
+	}
+
+	const int pix_last = inside ? min(tile_max, loadPixelLastContrib(n_contrib, cam, W, H, y, x, CAMERA_BATCH)) : 0;
+	const int bucket_shift = (int)image_plan->y;
+	const int bucket_size = 1 << bucket_shift;
+	const int bucket_mask = bucket_size - 1;
+	const uint32_t first_bucket = firstBucket(per_tile_bucket_offset, tile_id);
+	const int b_stride = auxBucketStride<HAS_DEPTH, HAS_FLOW>();
 	const float px = (float)x, py = (float)y;
 
 	__shared__ float2 s_xy[BLOCK_SIZE];
-	__shared__ float4 s_con_o[BLOCK_SIZE];
+	__shared__ float4 s_con_o[BLOCK_SIZE]; // pre-scaled conic * (-0.5*log2e) in .xyz, opacity in .w
 	__shared__ float s_depth[HAS_DEPTH ? BLOCK_SIZE : 1];
 	__shared__ float2 s_flow[HAS_FLOW ? BLOCK_SIZE : 1];
-	__shared__ uint32_t s_gid[BLOCK_SIZE];
 
-	constexpr float kInvConicScale = -2.0f / kLog2e;
 	float T = 1.0f;
 	float D = 0.0f;
 	float Fx = 0.0f, Fy = 0.0f;
-	int last_contrib = 0;
-	bool done = !inside;
+	bool done = !inside || (pix_last <= 0);
 
-	// Pass 1: front-to-back FP32 accumulated projection depth and/or 2D optical flow.
 	for (int base = 0; base < tile_max; base += BLOCK_SIZE)
 	{
 		if (__syncthreads_and(done))
@@ -890,9 +935,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 		{
 			const uint32_t gid = point_list[range.x + idx];
 			const Mean2DConicOpacity m = means2D_conic_opacity[gid];
-			const float4 c = unpackConicOpacity(m);
 			s_xy[tid] = m.xy;
-			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
+			s_con_o[tid] = unpackConicOpacity(m);
 			if constexpr (HAS_DEPTH)
 				s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
 			if constexpr (HAS_FLOW)
@@ -902,94 +946,229 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 		const int chunk = min(BLOCK_SIZE, tile_max - base);
 		for (int j = 0; !done && j < chunk; ++j)
 		{
-			const float dx = s_xy[j].x - px;
-			const float dy = s_xy[j].y - py;
-			const float4 co = s_con_o[j];
-			const float power = -0.5f * (co.x * dx * dx + co.z * dy * dy) - co.y * dx * dy;
-			if (power > 0.0f)
-				continue;
-			const float alpha = fminf(kMaxAlpha, co.w * expf(power));
-			if (alpha < (1.0f / 256.0f))
-				continue;
-			const float next_T = T * (1.0f - alpha);
-			if (next_T < (1.0f / 8192.0f))
+			const int contrib_idx = base + j;
+			if (contrib_idx >= pix_last)
 			{
 				done = true;
 				break;
 			}
-			const float w = alpha * T;
-			if constexpr (HAS_DEPTH)
-				D = fmaf(w, s_depth[j], D);
-			if constexpr (HAS_FLOW)
+			const float dx = s_xy[j].x - px;
+			const float dy = s_xy[j].y - py;
+			const float4 co = s_con_o[j];
+			// co.xyz already carries -0.5 * log2(e) factor, so power_log2 <= 0!
+			const float power_log2 = fmaf(co.x, dx * dx, fmaf(co.z, dy * dy, 2.0f * co.y * dx * dy));
+			if (power_log2 <= 0.0f && power_log2 >= -16.0f)
 			{
-				Fx = fmaf(w, s_flow[j].x, Fx);
-				Fy = fmaf(w, s_flow[j].y, Fy);
+				const float alpha = fminf(kMaxAlpha, co.w * exp2Approx(power_log2));
+				if (alpha >= (1.0f / 256.0f))
+				{
+					const float w = alpha * T;
+					if constexpr (HAS_DEPTH)
+						D = fmaf(w, s_depth[j], D);
+					if constexpr (HAS_FLOW)
+					{
+						Fx = fmaf(w, s_flow[j].x, Fx);
+						Fy = fmaf(w, s_flow[j].y, Fy);
+					}
+					T *= (1.0f - alpha);
+				}
 			}
-			T = next_T;
-			last_contrib = base + j + 1;
+			if (((contrib_idx + 1) & bucket_mask) == 0 && (contrib_idx + 1) < pix_last)
+			{
+				const uint32_t b_slot = first_bucket + (uint32_t)(contrib_idx >> bucket_shift);
+				const size_t boff = ((size_t)b_slot * BLOCK_SIZE + (size_t)tid) * (size_t)b_stride;
+				int pos = 0;
+				aux_bucket_scratch[boff + pos++] = T;
+				if constexpr (HAS_DEPTH)
+					aux_bucket_scratch[boff + pos++] = D;
+				if constexpr (HAS_FLOW)
+				{
+					aux_bucket_scratch[boff + pos++] = Fx;
+					aux_bucket_scratch[boff + pos++] = Fy;
+				}
+			}
 		}
 		block.sync();
 	}
 
-	float g_D = 0.0f;
-	float g_Fx = 0.0f, g_Fy = 0.0f;
-	if (inside)
+	if (x < W && y < H)
 	{
+		float g_D = 0.0f, g_Fx = 0.0f, g_Fy = 0.0f;
+		if (inside)
+		{
+			if constexpr (HAS_DEPTH)
+			{
+				if (cam_depth && D > 1e-6f)
+				{
+					const float disp = 1.0f / D;
+					const float gt_disp = gt_depth_ptr[(size_t)y * W + x];
+					const float diff = disp - gt_disp;
+					const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
+					const float scale_d = depth_sup.weight / (float)((size_t)B * (size_t)valid_h_d * (size_t)valid_w_d);
+					g_D = -scale_d * sgn / (D * D);
+				}
+			}
+			if constexpr (HAS_FLOW)
+			{
+				if (cam_flow)
+				{
+					const size_t plane = (size_t)H * (size_t)W;
+					const size_t off = (size_t)y * W + x;
+					const float dfx = Fx - gt_flow_ptr[off];
+					const float dfy = Fy - gt_flow_ptr[plane + off];
+					const float epe = sqrtf(dfx * dfx + dfy * dfy + 1e-6f);
+					const float diag = sqrtf((float)((size_t)valid_h_f * (size_t)valid_h_f
+						+ (size_t)valid_w_f * (size_t)valid_w_f));
+					const float scale_f = flow_sup.weight
+						/ ((float)((size_t)B * (size_t)valid_h_f * (size_t)valid_w_f) * diag);
+					const float inv_epe = scale_f / epe;
+					g_Fx = inv_epe * dfx;
+					g_Fy = inv_epe * dfy;
+				}
+			}
+		}
+		int pos = 0;
+		aux_pix_scratch[pix_off + pos++] = T;
 		if constexpr (HAS_DEPTH)
 		{
-			if (cam_depth && D > 1e-6f)
-			{
-				const float disp = 1.0f / D;
-				const float gt_disp = gt_depth_ptr[(size_t)y * W + x];
-				const float diff = disp - gt_disp;
-				const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
-				const float scale_d = depth_sup.weight / (float)((size_t)B * (size_t)valid_h_d * (size_t)valid_w_d);
-				g_D = -scale_d * sgn / (D * D);
-			}
+			aux_pix_scratch[pix_off + pos++] = D;
+			aux_pix_scratch[pix_off + pos++] = g_D;
 		}
 		if constexpr (HAS_FLOW)
 		{
-			if (cam_flow)
-			{
-				const size_t plane = (size_t)H * (size_t)W;
-				const size_t off = (size_t)y * W + x;
-				const float dfx = Fx - gt_flow_ptr[off];
-				const float dfy = Fy - gt_flow_ptr[plane + off];
-				const float epe = sqrtf(dfx * dfx + dfy * dfy + 1e-6f);
-				const float diag = sqrtf((float)((size_t)valid_h_f * (size_t)valid_h_f
-					+ (size_t)valid_w_f * (size_t)valid_w_f));
-				const float scale_f = flow_sup.weight
-					/ ((float)((size_t)B * (size_t)valid_h_f * (size_t)valid_w_f) * diag);
-				const float inv_epe = scale_f / epe;
-				g_Fx = inv_epe * dfx;
-				g_Fy = inv_epe * dfy;
-			}
+			aux_pix_scratch[pix_off + pos++] = Fx;
+			aux_pix_scratch[pix_off + pos++] = Fy;
+			aux_pix_scratch[pix_off + pos++] = g_Fx;
+			aux_pix_scratch[pix_off + pos++] = g_Fy;
 		}
 	}
-	const bool has_pixel_grad = (g_D != 0.0f) || (g_Fx != 0.0f) || (g_Fy != 0.0f);
-	if (!__syncthreads_or(has_pixel_grad))
-		return;
+}
 
-	// Pass 2: back-to-front FP32 gradient accumulation into projected_grads, dL_ddepth, and dL_dflows2d.
-	float T_cur = T;
-	float accum_rec_D = 0.0f;
-	float accum_rec_Fx = 0.0f, accum_rec_Fy = 0.0f;
+__device__ __forceinline__ void atomicAddRelaxed(float* addr, float val)
+{
+	if (val != 0.0f)
+		asm volatile("red.relaxed.gpu.global.add.f32 [%0], %1;" :: "l"(addr), "f"(val));
+}
+
+// Pass 2: Bucket-parallel, exp2Approx, block-reduced (1 atomic per Gaussian per bucket!) backward kernel.
+template <bool HAS_DEPTH, bool HAS_FLOW, bool ABS_GRAD, bool CAMERA_BATCH>
+__global__ void __launch_bounds__(BLOCK_SIZE) auxBackwardBucketCUDA(
+	const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
+	const int W, const int H, const TileGrid tiles, const uint32_t* __restrict__ per_tile_bucket_offset,
+	const uint32_t* __restrict__ bucket_to_tile, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
+	const float* __restrict__ cov2D_depth, const float2* __restrict__ flows2d,
+	const uint32_t* __restrict__ n_contrib, const uint32_t* __restrict__ max_contrib,
+	const float* __restrict__ aux_pix_scratch, const float* __restrict__ aux_bucket_scratch,
+	Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, float2* __restrict__ dL_dmean2D_abs,
+	float* __restrict__ dL_dopacity, float* __restrict__ dL_ddepth, float2* __restrict__ dL_dflows2d)
+{
+	if (pair_overflow::overflowed())
+		return;
+	const uint32_t num_work = min(*queue.total, queue.cap);
+	const uint32_t order_base = *queue.order_base;
+	const int bucket_shift = (int)queue.image_plan->y;
+	const int bucket_size = 1 << bucket_shift;
+
+	auto block = cg::this_thread_block();
+	const uint32_t tid = block.thread_rank();
+	const uint32_t lane = tid & 31u;
+	const uint32_t warp = tid >> 5;
+	constexpr int kWarps = BLOCK_SIZE / 32;
+	constexpr int kMaxRegs = 11;
+	__shared__ float s_red[kWarps][kMaxRegs];
+	__shared__ float2 s_xy[1 << kMaxBucketShift];
+	__shared__ float4 s_con_o[1 << kMaxBucketShift];
+	__shared__ float s_depth[HAS_DEPTH ? (1 << kMaxBucketShift) : 1];
+	__shared__ float2 s_flow[HAS_FLOW ? (1 << kMaxBucketShift) : 1];
+	__shared__ uint32_t s_gid[1 << kMaxBucketShift];
+
+	const int pix_stride = auxPixStride<HAS_DEPTH, HAS_FLOW>();
+	const int b_stride = auxBucketStride<HAS_DEPTH, HAS_FLOW>();
+	constexpr float kInvConicScale = -2.0f / kLog2e;
 	const float half_W = 0.5f * (float)W;
 	const float half_H = 0.5f * (float)H;
 
-	const int num_chunks = (tile_max + BLOCK_SIZE - 1) / BLOCK_SIZE;
-	for (int ch = num_chunks - 1; ch >= 0; --ch)
+	for (uint32_t work = blockIdx.x; work < num_work; work += gridDim.x)
 	{
-		const int base = ch * BLOCK_SIZE;
-		const int chunk = min(BLOCK_SIZE, tile_max - base);
-		if ((int)tid < chunk)
+		const uint32_t bucket = work < order_base ? work : queue.order[work - order_base];
+		const uint32_t tile_id = bucket_to_tile[bucket];
+		if (tile_id == kDeadBucket)
+			continue;
+
+		const uint32_t first_bucket = firstBucket(per_tile_bucket_offset, tile_id);
+		const int bucket_begin = (int)((bucket - first_bucket) << bucket_shift);
+		const uint2 range = ranges[tile_id];
+		const int bucket_end = min(min(bucket_begin + bucket_size, (int)(range.y - range.x)),
+			(int)max_contrib[tile_id]);
+		if (bucket_end <= bucket_begin)
+			continue;
+		const int bucket_count = bucket_end - bucket_begin;
+
+		const TileCamera tile = tileCamera<CAMERA_BATCH>(tile_id, tiles);
+		const int cam = (int)tile.cam;
+		const int x = (int)(tile.tile_x * BLOCK_X + (tid % BLOCK_X));
+		const int y = (int)(tile.tile_y * BLOCK_Y + (tid / BLOCK_X));
+		const bool inside = (x < W && y < H);
+		const int pix_last = inside ? loadPixelLastContrib(n_contrib, cam, W, H, y, x, CAMERA_BATCH) : 0;
+
+		float g_D = 0.0f, g_Fx = 0.0f, g_Fy = 0.0f;
+		float T_cur = 1.0f;
+		float accum_rec_D = 0.0f, accum_rec_Fx = 0.0f, accum_rec_Fy = 0.0f;
+		const bool live_in_bucket = inside && (pix_last > bucket_begin);
+		if (live_in_bucket)
 		{
-			const uint32_t gid = point_list[range.x + base + (int)tid];
+			const size_t pix_off = (((size_t)cam * (size_t)H + (size_t)y) * (size_t)W + (size_t)x) * (size_t)pix_stride;
+			int pos = 0;
+			const float T_final = aux_pix_scratch[pix_off + pos++];
+			float D_tot = 0.0f, Fx_tot = 0.0f, Fy_tot = 0.0f;
+			if constexpr (HAS_DEPTH)
+			{
+				D_tot = aux_pix_scratch[pix_off + pos++];
+				g_D = aux_pix_scratch[pix_off + pos++];
+			}
+			if constexpr (HAS_FLOW)
+			{
+				Fx_tot = aux_pix_scratch[pix_off + pos++];
+				Fy_tot = aux_pix_scratch[pix_off + pos++];
+				g_Fx = aux_pix_scratch[pix_off + pos++];
+				g_Fy = aux_pix_scratch[pix_off + pos++];
+			}
+			if (pix_last > bucket_end)
+			{
+				const size_t boff = ((size_t)bucket * BLOCK_SIZE + (size_t)tid) * (size_t)b_stride;
+				int bpos = 0;
+				T_cur = aux_bucket_scratch[boff + bpos++];
+				const float inv_T = T_cur > 1e-7f ? (1.0f / T_cur) : 0.0f;
+				if constexpr (HAS_DEPTH)
+				{
+					const float D_pref = aux_bucket_scratch[boff + bpos++];
+					accum_rec_D = (D_tot - D_pref) * inv_T;
+				}
+				if constexpr (HAS_FLOW)
+				{
+					const float Fx_pref = aux_bucket_scratch[boff + bpos++];
+					const float Fy_pref = aux_bucket_scratch[boff + bpos++];
+					accum_rec_Fx = (Fx_tot - Fx_pref) * inv_T;
+					accum_rec_Fy = (Fy_tot - Fy_pref) * inv_T;
+				}
+			}
+			else
+			{
+				T_cur = T_final;
+			}
+		}
+
+		const bool has_pixel_grad = live_in_bucket && ((g_D != 0.0f) || (g_Fx != 0.0f) || (g_Fy != 0.0f));
+		if (!__syncthreads_or(has_pixel_grad))
+			continue;
+
+		if ((int)tid < bucket_count)
+		{
+			const uint32_t gid = point_list[range.x + bucket_begin + (int)tid];
 			const Mean2DConicOpacity m = means2D_conic_opacity[gid];
-			const float4 c = unpackConicOpacity(m);
 			s_gid[tid] = gid;
 			s_xy[tid] = m.xy;
-			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
+			s_con_o[tid] = unpackConicOpacity(m);
 			if constexpr (HAS_DEPTH)
 				s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
 			if constexpr (HAS_FLOW)
@@ -997,9 +1176,10 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 		}
 		block.sync();
 
-		for (int j = chunk - 1; j >= 0; --j)
+		const float px = (float)x, py = (float)y;
+		for (int j = bucket_count - 1; j >= 0; --j)
 		{
-			const int contrib_idx = base + j;
+			const int contrib_idx = bucket_begin + j;
 			float dL_dmx = 0.0f, dL_dmy = 0.0f;
 			float dL_dca = 0.0f, dL_dcb = 0.0f, dL_dcc = 0.0f;
 			float dL_dabs_x = 0.0f, dL_dabs_y = 0.0f;
@@ -1007,15 +1187,15 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 			float dL_dfx = 0.0f, dL_dfy = 0.0f;
 			bool active = false;
 
-			if (has_pixel_grad && contrib_idx < last_contrib)
+			if (has_pixel_grad && contrib_idx < pix_last)
 			{
 				const float dx = s_xy[j].x - px;
 				const float dy = s_xy[j].y - py;
 				const float4 co = s_con_o[j];
-				const float power = -0.5f * (co.x * dx * dx + co.z * dy * dy) - co.y * dx * dy;
-				if (power <= 0.0f)
+				const float power_log2 = fmaf(co.x, dx * dx, fmaf(co.z, dy * dy, 2.0f * co.y * dx * dy));
+				if (power_log2 <= 0.0f && power_log2 >= -16.0f)
 				{
-					const float G = expf(power);
+					const float G = exp2Approx(power_log2);
 					const float raw_alpha = co.w * G;
 					const float alpha = fminf(kMaxAlpha, raw_alpha);
 					if (alpha >= (1.0f / 256.0f))
@@ -1044,8 +1224,11 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 						{
 							const float dL_dpower = alpha * dL_dalpha;
 							dL_dop = G * dL_dalpha;
-							const float dL_du = -dL_dpower * (co.x * dx + co.y * dy);
-							const float dL_dv = -dL_dpower * (co.y * dx + co.z * dy);
+							const float ca = co.x * kInvConicScale;
+							const float cb = co.y * kInvConicScale;
+							const float cc = co.z * kInvConicScale;
+							const float dL_du = -dL_dpower * (ca * dx + cb * dy);
+							const float dL_dv = -dL_dpower * (cb * dx + cc * dy);
 							dL_dmx = half_W * dL_du;
 							dL_dmy = half_H * dL_dv;
 							if constexpr (ABS_GRAD)
@@ -1061,7 +1244,9 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 				}
 			}
 
-			if (__any_sync(kFullMask, active))
+			// Block-wide 4-warp reduction -> only 1 single relaxed atomic per Gaussian per bucket!
+			const bool block_active = __syncthreads_or(active);
+			if (block_active)
 			{
 				dL_dmx = warpSum32(dL_dmx);
 				dL_dmy = warpSum32(dL_dmy);
@@ -1069,40 +1254,42 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 				dL_dcb = warpSum32(dL_dcb);
 				dL_dcc = warpSum32(dL_dcc);
 				dL_dop = warpSum32(dL_dop);
-				if constexpr (HAS_DEPTH)
-					dL_dz = warpSum32(dL_dz);
-				if constexpr (HAS_FLOW)
-				{
-					dL_dfx = warpSum32(dL_dfx);
-					dL_dfy = warpSum32(dL_dfy);
-				}
-				if constexpr (ABS_GRAD)
-				{
-					dL_dabs_x = warpSum32(dL_dabs_x);
-					dL_dabs_y = warpSum32(dL_dabs_y);
-				}
+				if constexpr (HAS_DEPTH) dL_dz = warpSum32(dL_dz);
+				if constexpr (HAS_FLOW) { dL_dfx = warpSum32(dL_dfx); dL_dfy = warpSum32(dL_dfy); }
+				if constexpr (ABS_GRAD) { dL_dabs_x = warpSum32(dL_dabs_x); dL_dabs_y = warpSum32(dL_dabs_y); }
 				if (lane == 0u)
 				{
-					const uint32_t gid = s_gid[j];
-					if (dL_dmx != 0.0f) atomicAdd(&dL_dmean2D_conic_color[gid].dL_dmean2D.x, dL_dmx);
-					if (dL_dmy != 0.0f) atomicAdd(&dL_dmean2D_conic_color[gid].dL_dmean2D.y, dL_dmy);
-					if (dL_dca != 0.0f) atomicAdd(&dL_dmean2D_conic_color[gid].dL_dconic2D.x, dL_dca);
-					if (dL_dcb != 0.0f) atomicAdd(&dL_dmean2D_conic_color[gid].dL_dconic2D.y, dL_dcb);
-					if (dL_dcc != 0.0f) atomicAdd(&dL_dmean2D_conic_color[gid].dL_dconic2D.z, dL_dcc);
-					if constexpr (ABS_GRAD)
+					s_red[warp][0] = dL_dmx; s_red[warp][1] = dL_dmy;
+					s_red[warp][2] = dL_dca; s_red[warp][3] = dL_dcb; s_red[warp][4] = dL_dcc;
+					s_red[warp][5] = dL_dop;
+					s_red[warp][6] = dL_dz;
+					s_red[warp][7] = dL_dfx; s_red[warp][8] = dL_dfy;
+					s_red[warp][9] = dL_dabs_x; s_red[warp][10] = dL_dabs_y;
+				}
+				block.sync();
+				if (tid < kMaxRegs)
+				{
+					float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+					if (sum != 0.0f)
 					{
-						if (dL_dabs_x != 0.0f) atomicAdd(&dL_dmean2D_abs[gid].x, dL_dabs_x);
-						if (dL_dabs_y != 0.0f) atomicAdd(&dL_dmean2D_abs[gid].y, dL_dabs_y);
-					}
-					if (dL_dop != 0.0f) atomicAdd(dL_dopacity + gid, dL_dop);
-					if constexpr (HAS_DEPTH)
-						if (dL_dz != 0.0f) atomicAdd(dL_ddepth + gid, dL_dz);
-					if constexpr (HAS_FLOW)
-					{
-						if (dL_dfx != 0.0f) atomicAdd(&dL_dflows2d[gid].x, dL_dfx);
-						if (dL_dfy != 0.0f) atomicAdd(&dL_dflows2d[gid].y, dL_dfy);
+						const uint32_t gid = s_gid[j];
+						switch (tid)
+						{
+						case 0: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.x, sum); break;
+						case 1: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.y, sum); break;
+						case 2: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.x, sum); break;
+						case 3: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.y, sum); break;
+						case 4: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.z, sum); break;
+						case 5: atomicAddRelaxed(dL_dopacity + gid, sum); break;
+						case 6: if constexpr (HAS_DEPTH) atomicAddRelaxed(dL_ddepth + gid, sum); break;
+						case 7: if constexpr (HAS_FLOW) atomicAddRelaxed(&dL_dflows2d[gid].x, sum); break;
+						case 8: if constexpr (HAS_FLOW) atomicAddRelaxed(&dL_dflows2d[gid].y, sum); break;
+						case 9: if constexpr (ABS_GRAD) atomicAddRelaxed(&dL_dmean2D_abs[gid].x, sum); break;
+						case 10: if constexpr (ABS_GRAD) atomicAddRelaxed(&dL_dmean2D_abs[gid].y, sum); break;
+						}
 					}
 				}
+				block.sync();
 			}
 		}
 		block.sync();
@@ -1111,28 +1298,61 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 }
 
 void BACKWARD::auxLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
+	const BucketQueue& buckets, const uint32_t* per_tile_bucket_offset, const uint32_t* bucket_to_tile,
 	const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
-	const uint32_t* max_contrib, const DepthSupervision& depth_sup, const FlowSupervision& flow_sup,
+	const uint32_t* n_contrib, const uint32_t* max_contrib, const DepthSupervision& depth_sup,
+	const FlowSupervision& flow_sup, float* aux_pix_scratch, float* aux_bucket_scratch,
 	Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity,
 	float* dL_ddepth, float2* dL_dflows2d, cudaStream_t stream, launch_graph::List* record)
 {
 	const bool hd = depth_sup.enabled() && cov2D_depth != nullptr && dL_ddepth != nullptr;
 	const bool hf = flow_sup.enabled() && flows2d != nullptr && dL_dflows2d != nullptr;
-	if (!hd && !hf)
+	if ((!hd && !hf) || buckets.cap == 0 || aux_pix_scratch == nullptr || aux_bucket_scratch == nullptr)
 		return;
 	const bool ag = dL_dmean2D_abs != nullptr;
-	const dim3 grid(horizontalTiles(W), verticalTiles(H), (unsigned int)B);
-	auto launch = [&](auto kernel) {
-		launch_graph::launchOrRecord(stream, record, kernel, grid, dim3(BLOCK_SIZE), 0u,
-			B, W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, flows2d, max_contrib,
-			depth_sup, flow_sup, dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, dL_ddepth, dL_dflows2d);
+	const bool batch = B > 1;
+	const dim3 fwd_grid(horizontalTiles(W), verticalTiles(H), (unsigned int)B);
+	const unsigned int bwd_blocks = std::min(buckets.cap, 4096u);
+	const TileGrid tgrid = tileGrid(W, H);
+
+	auto run = [&](auto fwd_k, auto bwd_k) {
+		launch_graph::launchOrRecord(stream, record, fwd_k, fwd_grid, dim3(BLOCK_SIZE), 0u,
+			B, W, H, ranges, point_list, buckets.image_plan, per_tile_bucket_offset,
+			means2D_conic_opacity, cov2D_depth, flows2d, n_contrib, max_contrib, depth_sup, flow_sup,
+			aux_pix_scratch, aux_bucket_scratch);
+		launch_graph::launchOrRecord(stream, record, bwd_k, dim3(bwd_blocks), dim3(BLOCK_SIZE), 0u,
+			buckets, ranges, point_list, W, H, tgrid, per_tile_bucket_offset, bucket_to_tile,
+			means2D_conic_opacity, cov2D_depth, flows2d, n_contrib, max_contrib, aux_pix_scratch, aux_bucket_scratch,
+			dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, dL_ddepth, dL_dflows2d);
 	};
+
 	if (hd && hf)
-		ag ? launch(auxLossAndBackwardCUDA<true, true, true>) : launch(auxLossAndBackwardCUDA<true, true, false>);
+	{
+		if (batch)
+			ag ? run(auxForwardAndLossCUDA<true, true, true>, auxBackwardBucketCUDA<true, true, true, true>)
+			   : run(auxForwardAndLossCUDA<true, true, true>, auxBackwardBucketCUDA<true, true, false, true>);
+		else
+			ag ? run(auxForwardAndLossCUDA<true, true, false>, auxBackwardBucketCUDA<true, true, true, false>)
+			   : run(auxForwardAndLossCUDA<true, true, false>, auxBackwardBucketCUDA<true, true, false, false>);
+	}
 	else if (hd)
-		ag ? launch(auxLossAndBackwardCUDA<true, false, true>) : launch(auxLossAndBackwardCUDA<true, false, false>);
+	{
+		if (batch)
+			ag ? run(auxForwardAndLossCUDA<true, false, true>, auxBackwardBucketCUDA<true, false, true, true>)
+			   : run(auxForwardAndLossCUDA<true, false, true>, auxBackwardBucketCUDA<true, false, false, true>);
+		else
+			ag ? run(auxForwardAndLossCUDA<true, false, false>, auxBackwardBucketCUDA<true, false, true, false>)
+			   : run(auxForwardAndLossCUDA<true, false, false>, auxBackwardBucketCUDA<true, false, false, false>);
+	}
 	else
-		ag ? launch(auxLossAndBackwardCUDA<false, true, true>) : launch(auxLossAndBackwardCUDA<false, true, false>);
+	{
+		if (batch)
+			ag ? run(auxForwardAndLossCUDA<false, true, true>, auxBackwardBucketCUDA<false, true, true, true>)
+			   : run(auxForwardAndLossCUDA<false, true, true>, auxBackwardBucketCUDA<false, true, false, true>);
+		else
+			ag ? run(auxForwardAndLossCUDA<false, true, false>, auxBackwardBucketCUDA<false, true, true, false>)
+			   : run(auxForwardAndLossCUDA<false, true, false>, auxBackwardBucketCUDA<false, true, false, false>);
+	}
 }
 
 static size_t bucketSmemBytes(int shift)

@@ -138,6 +138,10 @@ namespace FORWARD
 		const Mean2DConicOpacity* means2D_conic_opacity, const float2* flows2d, float* out_flow,
 		cudaStream_t stream);
 
+	void renderAux(int W, int H, const uint2* ranges, const uint32_t* point_list,
+		const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
+		float* out_alpha, float* out_depth, float* out_flow, cudaStream_t stream);
+
 	template <Variant VARIANT>
 	void fillBackground(int W, int H, const float* bg_color, void* out, cudaStream_t stream);
 	int trainingResidentBlocks(int B);
@@ -189,8 +193,10 @@ namespace BACKWARD
 		cudaStream_t stream, launch_graph::List* record);
 
 	void auxLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
+		const BucketQueue& buckets, const uint32_t* per_tile_bucket_offset, const uint32_t* bucket_to_tile,
 		const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
-		const uint32_t* max_contrib, const DepthSupervision& depth_sup, const FlowSupervision& flow_sup,
+		const uint32_t* n_contrib, const uint32_t* max_contrib, const DepthSupervision& depth_sup,
+		const FlowSupervision& flow_sup, float* aux_pix_scratch, float* aux_bucket_scratch,
 		Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity,
 		float* dL_ddepth, float2* dL_dflows2d, cudaStream_t stream, launch_graph::List* record);
 

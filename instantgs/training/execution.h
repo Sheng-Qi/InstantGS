@@ -36,6 +36,7 @@ struct TrainingSceneArgs
 	at::Tensor background;
 	float compact_box_mult = 0.0f;
 	at::Tensor geomBuffer, binningBuffer, imgBuffer, sampleBuffer, projectedGradBuffer, cov2D_depth_buffer, flow2d_buffer;
+	at::Tensor aux_pix_buffer, aux_bucket_buffer, bg_f32_buffer;
 	// Optional 4D dynamic Gaussian bindings (aliases into TrainingStorage).
 	at::Tensor t_center, t_scale, motions;
 	at::Tensor t_center_m1, t_center_v2;
@@ -47,6 +48,28 @@ struct TrainingSceneArgs
 	// Optional per-camera learnable time offsets (train_time=true).
 	at::Tensor delta_time, delta_time_m1, delta_time_v2, delta_time_grad;
 	float delta_time_lr = 0.0f, time_reg_weight = 1e-4f;
+	// Optional native ColorTransform (CameraColorTransform / BilateralGrid)
+	int color_tf_mode = 0;
+	int num_color_cameras = 0;
+	int color_tf_grid_w = 8, color_tf_grid_y = 16, color_tf_grid_x = 16;
+	bool color_tf_use_alpha = true;
+	bool use_spatial_bg = false;
+	at::Tensor color_tf_params, color_tf_grad, color_tf_m1, color_tf_v2;
+	float color_tf_lr = 0.0f, color_tf_tv_weight = 1.0f;
+	// Optional native Background BilateralGrid (bg_grid)
+	bool bg_grid_enabled = false;
+	int bg_grid_w = 8, bg_grid_y = 16, bg_grid_x = 16;
+	at::Tensor bg_grid_params, bg_grid_grad, bg_grid_m1, bg_grid_v2;
+	float bg_grid_lr = 0.0f, bg_grid_tv_weight = 1.0f;
+	// Optional native 6-DoF Camera Pose optimization (train_camera=true)
+	int num_pose_cameras = 0;
+	at::Tensor pose_R0, pose_T0, view_to_pose_cam;
+	at::Tensor delta_rot, delta_rot_m1, delta_rot_v2;
+	at::Tensor delta_trans, delta_trans_m1, delta_trans_v2;
+	at::Tensor pose_grad;
+	at::Tensor stacked_views, stacked_centers;
+	float cam_rot_lr = 0.0f, cam_trans_lr = 0.0f;
+	float cam_rot_reg = 1e-4f, cam_trans_reg = 1e-4f;
 };
 
 struct TrainingDrawArgs
@@ -54,8 +77,9 @@ struct TrainingDrawArgs
 	at::Tensor viewmatrix, campos;
 	std::vector<float> tan_fovx, tan_fovy;
 	std::vector<float> cx, cy, timestamps;
-	std::vector<int> valid_heights, valid_widths, time_camera_ids;
-	std::vector<at::Tensor> bg_images, fg_masks, depth_images, flow_images;
+	std::vector<int> valid_heights, valid_widths, time_camera_ids, color_camera_ids, pose_camera_ids;
+	std::vector<at::Tensor> bg_images, bg_trusted_masks, fg_masks, depth_images, flow_images;
+	std::vector<float> bg_colors;  // flat B*3 per-view solid RGB (-1 = use global bg_color)
 	uint32_t mask_composite_bits = 0u;
 	float depth_weight = 0.0f;
 	float flow_weight = 0.0f;
