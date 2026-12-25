@@ -410,9 +410,10 @@ FreqCameraTerms freqCameraTerms(const FreqCameraArgs& cams, const int B)
 	FreqCameraTerms t{};
 	for (int c = 0; c < B; ++c) {
 		const int width = cams.st_W[c], height = cams.st_H[c];
-		t.cx[c] = (width - 1.0f) * 0.5f;
-		t.cy[c] = (height - 1.0f) * 0.5f;
-		const ViewIntrinsics view = viewIntrinsics(width, height, cams.tan_fovx[c], cams.tan_fovy[c]);
+		const ViewIntrinsics view = viewIntrinsics(width, height, cams.tan_fovx[c], cams.tan_fovy[c],
+			cams.cx[c], cams.cy[c]);
+		t.cx[c] = view.cx;
+		t.cy[c] = view.cy;
 		t.limx[c] = view.limx;
 		t.limy[c] = view.limy;
 		t.fx[c] = view.focal_x;

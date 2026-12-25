@@ -192,6 +192,8 @@ __device__ __forceinline__ void addDensificationStats(DensificationStats& stats,
 struct CovarianceBackwardResult
 {
 	float3 mean_gradient;
+	float3 motion_gradient;
+	float t_center_pos_gradient;
 	unsigned int update_mask;
 	OpacityEntropy opacity_only;
 };
@@ -200,13 +202,13 @@ template<int B>
 __device__ __forceinline__ bool renderGradientIsZero(
 	const float* __restrict__ projected_grads, const int P, const int idx, const unsigned int visible_views)
 {
-	if (projected_grads[projected_grads::opacityOffset(B, P) + idx] != 0.f)
-		return false;
 	#pragma unroll
 	for (int v = 0; v < B; ++v)
 	{
 		if (!viewVisible(visible_views, v))
 			continue;
+		if (projected_grads[projected_grads::opacityOffset(B, P) + (size_t)v * (size_t)P + (size_t)idx] != 0.f)
+			return false;
 		const float4* const record = reinterpret_cast<const float4*>(projected_grads)
 			+ projected_grads::kRecordVectors * ((size_t)v * (size_t)P + (size_t)idx);
 		const float4 a = record[0], b = record[1];
@@ -216,6 +218,21 @@ __device__ __forceinline__ bool renderGradientIsZero(
 			return false;
 	}
 	return true;
+}
+
+__device__ __forceinline__ void fp32AdamScalar(float& param, float& m1, float& v2, const float g,
+	const float lr, const float beta1, const float beta2, const float eps,
+	const float inv_bc1, const float inv_bc2_sqrt)
+{
+	if (lr <= 0.0f)
+		return;
+	const float next_m = fmaf(beta1, m1, (1.0f - beta1) * g);
+	const float next_v = fmaf(beta2, v2, (1.0f - beta2) * g * g);
+	m1 = next_m;
+	v2 = next_v;
+	const float m_hat = next_m * inv_bc1;
+	const float v_hat_sqrt = sqrtf(fmaxf(next_v, 0.0f)) * inv_bc2_sqrt;
+	param -= lr * (m_hat / (v_hat_sqrt + eps));
 }
 
 template<int B>
@@ -230,7 +247,8 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	const unsigned int visible_views, const float3* __restrict__ means, const vec3* __restrict__ scales,
 	const vec4* __restrict__ rotations, const BatchIntrinsics<B>& intrinsics, const float* __restrict__ viewmatrix,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
-	const CameraImageIndicesFor<B>& image_indices, const AdamStep& step, float3& mean)
+	const CameraImageIndicesFor<B>& image_indices, const AdamStep& step, const Temporal4DArgs& temporal,
+	float3& mean, float& t_c, float& t_s, float3& vel)
 {
 	__shared__ float scale_gradient_warp[kShBatchThreads / 32][warpScratchFloats(3)];
 	__shared__ float rotation_gradient_warp[kShBatchThreads / 32][warpScratchFloats(4)];
@@ -238,6 +256,7 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	const int warp = (int)(threadIdx.x >> 5);
 	const bool valid = idx < P;
 	const bool visible_any = visible_views != 0u;
+	const bool is_4d = temporal.t_center != nullptr;
 	CovarianceBackwardResult result{};
 	if (__any_sync(kFullMask, valid && (step.sparse == 0 || visible_any)))
 		covAdamPrefetchWarpGaussians(step, idx - lane);
@@ -248,6 +267,12 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 		scale_raw = scales[idx];
 		rotation_raw = loadRotation(rotations, idx);
 		mean = means[idx];
+		if (is_4d)
+		{
+			t_c = temporal.t_center[idx];
+			t_s = temporal.t_scale[idx];
+			vel = {temporal.motions[3 * idx + 0], temporal.motions[3 * idx + 1], temporal.motions[3 * idx + 2]};
+		}
 	}
 	const bool skip_main_update = visible_any && step.sparse != 0
 		&& renderGradientIsZero<B>(reinterpret_cast<const float*>(dL_dmean2D_conic_color), P, idx, visible_views);
@@ -275,17 +300,30 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 	};
 	mat3 grad_scaled_rotation(0.0f);
 	float3 mean_grad = {0.0f, 0.0f, 0.0f};
+	float3 motion_grad = {0.0f, 0.0f, 0.0f};
+	float tc_pos_grad = 0.0f;
 	#pragma unroll
 	for (int v = 0; v < B; ++v)
 	{
 		if (!viewVisible(cov_views, v))
 			continue;
-		const float3 mean_grad_v = computeCov2DBackward(idx, mean, activations.scale, R, intrinsics.view[v],
+		const float dt = is_4d ? (temporal.timestamps[v] - t_c) : 0.0f;
+		const float3 mean_v = is_4d
+			? make_float3(fmaf(dt, vel.x, mean.x), fmaf(dt, vel.y, mean.y), fmaf(dt, vel.z, mean.z))
+			: mean;
+		const float3 mean_grad_v = computeCov2DBackward(idx, mean_v, activations.scale, R, intrinsics.view[v],
 			viewmatrix + 16u * (unsigned)image_indices.index[v],
 			dL_dmean2D_conic_color + (size_t)P * (size_t)v, grad2d(v), grad_scaled_rotation);
-		mean_grad.x = v == 0 ? mean_grad_v.x : mean_grad.x + mean_grad_v.x;
-		mean_grad.y = v == 0 ? mean_grad_v.y : mean_grad.y + mean_grad_v.y;
-		mean_grad.z = v == 0 ? mean_grad_v.z : mean_grad.z + mean_grad_v.z;
+		mean_grad.x += mean_grad_v.x;
+		mean_grad.y += mean_grad_v.y;
+		mean_grad.z += mean_grad_v.z;
+		if (is_4d)
+		{
+			motion_grad.x = fmaf(dt, mean_grad_v.x, motion_grad.x);
+			motion_grad.y = fmaf(dt, mean_grad_v.y, motion_grad.y);
+			motion_grad.z = fmaf(dt, mean_grad_v.z, motion_grad.z);
+			tc_pos_grad -= (mean_grad_v.x * vel.x + mean_grad_v.y * vel.y + mean_grad_v.z * vel.z);
+		}
 	}
 	if (step.densification_stats != nullptr && visible_any)
 	{
@@ -298,7 +336,11 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 		step.densification_stats[idx] = stats;
 	}
 	if (visible_any && !skip_main_update)
+	{
 		result.mean_gradient = mean_grad;
+		result.motion_gradient = motion_grad;
+		result.t_center_pos_gradient = tc_pos_grad;
+	}
 
 	const bool update = valid && (step.sparse == 0 || visible_any) && !skip_main_update;
 	vec3 grad_scale(0.f);
@@ -322,21 +364,28 @@ __device__ __forceinline__ CovarianceBackwardResult computeCov2DAndStep(const in
 
 template<int B>
 __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const int P, const unsigned int visible_views,
-	const float3 mean, const CovarianceBackwardResult& covariance, const int degree,
-	const signed char* __restrict__ sh_rest, const uint32_t* __restrict__ clamped_bits,
+	const float3 mean, const float t_c, const float t_s, const float3 vel, const CovarianceBackwardResult& covariance,
+	const int degree, const signed char* __restrict__ sh_rest, const uint32_t* __restrict__ clamped_bits,
 	const vec3* __restrict__ campos, const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color,
 	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B>& image_indices,
-	const ShAdamState& sh_adam, const AdamStep& step)
+	const ShAdamState& sh_adam, const AdamStep& step, const Temporal4DArgs& temporal)
 {
 	extern __shared__ float sh_batch_view_stage[];
 	const bool visible_any = visible_views != 0u;
+	const bool is_4d = temporal.t_center != nullptr;
 	const bool update_self = viewVisible(covariance.update_mask, threadIdx.x & 31);
 	const unsigned int color_views = update_self ? visible_views : 0u;
 	const bool warp_update_color = __any_sync(kFullMask, update_self);
 	const vec3 pos(mean.x, mean.y, mean.z);
 	vec3 xyz_accum(0.f);
+	float3 motion_accum = {0.f, 0.f, 0.f};
+	float tc_accum = 0.f;
 	if (visible_any)
+	{
 		xyz_accum = vec3(covariance.mean_gradient.x, covariance.mean_gradient.y, covariance.mean_gradient.z);
+		motion_accum = covariance.motion_gradient;
+		tc_accum = covariance.t_center_pos_gradient;
+	}
 	constexpr int EARLY = B < 4 ? B : 4;
 	vec3 color_gradient[EARLY];
 	#pragma unroll
@@ -374,8 +423,23 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 			: colorGradient(dL_dmean2D_conic_color + (size_t)P * (size_t)v, clamped_bits + v * visibilityWords(P),
 				B * visibilityWords(P), idx);
 		if (degree > 0)
-			computeColorFromSHPositionGradient(idx, degree, pos, campos[image_indices.index[v]], sh_rest,
-				gradient_v, direction_v, xyz_accum);
+		{
+			const float dt = is_4d ? (temporal.timestamps[v] - t_c) : 0.0f;
+			const vec3 pos_v = is_4d
+				? vec3(fmaf(dt, vel.x, pos.x), fmaf(dt, vel.y, pos.y), fmaf(dt, vel.z, pos.z))
+				: pos;
+			vec3 sh_pos_grad(0.f);
+			computeColorFromSHPositionGradient(idx, degree, pos_v, campos[image_indices.index[v]], sh_rest,
+				gradient_v, direction_v, sh_pos_grad);
+			xyz_accum += sh_pos_grad;
+			if (is_4d)
+			{
+				motion_accum.x = fmaf(dt, sh_pos_grad.x, motion_accum.x);
+				motion_accum.y = fmaf(dt, sh_pos_grad.y, motion_accum.y);
+				motion_accum.z = fmaf(dt, sh_pos_grad.z, motion_accum.z);
+				tc_accum -= (sh_pos_grad.x * vel.x + sh_pos_grad.y * vel.y + sh_pos_grad.z * vel.z);
+			}
+		}
 		if (v < kRegisterViews)
 		{
 			direction[v] = direction_v;
@@ -416,18 +480,80 @@ __device__ __forceinline__ void computeColorFromSHAndStep(const int idx, const i
 		opacity_step = true;
 		opacity_entropy = covariance.opacity_only.gradient;
 	}
+	float ts_accum = 0.0f;
 	if (update_self)
 	{
 		const float raw = step.opacity_param[idx];
 		const float sig = sigmoidApprox(raw);
-		const float accumulated = visible_any ? dL_dopacity[idx] : 0.0f;
-		opacity_gradient = accumulated * (1.0f - sig) * sig;
+		if (!is_4d)
+		{
+			float accumulated = 0.0f;
+			#pragma unroll
+			for (int v = 0; v < B; ++v)
+				if (viewVisible(visible_views, v))
+					accumulated += dL_dopacity[(size_t)v * (size_t)P + (size_t)idx];
+			opacity_gradient = accumulated * (1.0f - sig) * sig;
+		}
+		else
+		{
+			const float inv_ts = exp2Approx(-t_s * kLog2e);
+			float dL_do = 0.0f;
+			#pragma unroll
+			for (int v = 0; v < B; ++v)
+			{
+				if (!viewVisible(visible_views, v))
+					continue;
+				const float dt = temporal.timestamps[v] - t_c;
+				const float dt_s = dt * inv_ts;
+				const float dt_s2 = dt_s * dt_s;
+				const float trbf = exp2Approx(-dt_s2 * kLog2e);
+				const float g_eff = dL_dopacity[(size_t)v * (size_t)P + (size_t)idx];
+				dL_do = fmaf(g_eff, trbf, dL_do);
+				const float eff_term = g_eff * sig * trbf;
+				tc_accum = fmaf(eff_term, 2.0f * dt_s * inv_ts, tc_accum);
+				ts_accum = fmaf(eff_term, 2.0f * dt_s2, ts_accum);
+				if (temporal.reg_opacity_weight > 0.0f)
+					dL_do += (temporal.reg_opacity_weight / (float)(B * P)) * trbf;
+			}
+			opacity_gradient = dL_do * (1.0f - sig) * sig;
+		}
 		if (step.entropy_weight != 0.0f)
 			opacity_entropy = opacityEntropy<B>(step, sig, raw, visible_views).gradient;
 	}
 	mainAdamStepWarpGaussians<1>(step, step.opacity_param, step.opacity_moments, step.opacity_exponents, idx, P,
 		RegisterGradient{opacity_gradient}, __ballot_sync(kFullMask, opacity_step), step.opacity_step,
 		kAdamStreamOpacity, opacity_entropy, step.ema_opacity);
+
+	if (is_4d && update_self)
+	{
+		if (temporal.t_scale_weight > 0.0f && t_s < temporal.t_scale_min)
+		{
+			const float deficit = temporal.t_scale_min - t_s;
+			ts_accum -= 2.0f * temporal.t_scale_weight * deficit / (float)P;
+		}
+		float next_tc = t_c, next_ts = t_s;
+		fp32AdamScalar(next_tc, temporal.t_center_m1[idx], temporal.t_center_v2[idx], tc_accum,
+			temporal.t_center_lr, temporal.beta1, temporal.beta2, temporal.eps,
+			temporal.inv_bc1, temporal.inv_bc2_sqrt);
+		fp32AdamScalar(next_ts, temporal.t_scale_m1[idx], temporal.t_scale_v2[idx], ts_accum,
+			temporal.t_scale_lr, temporal.beta1, temporal.beta2, temporal.eps,
+			temporal.inv_bc1, temporal.inv_bc2_sqrt);
+		temporal.t_center[idx] = next_tc;
+		temporal.t_scale[idx] = next_ts;
+		float vx = vel.x, vy = vel.y, vz = vel.z;
+		fp32AdamScalar(vx, temporal.motions_m1[3 * idx + 0], temporal.motions_v2[3 * idx + 0], motion_accum.x,
+			temporal.motion_lr, temporal.beta1, temporal.beta2, temporal.eps,
+			temporal.inv_bc1, temporal.inv_bc2_sqrt);
+		fp32AdamScalar(vy, temporal.motions_m1[3 * idx + 1], temporal.motions_v2[3 * idx + 1], motion_accum.y,
+			temporal.motion_lr, temporal.beta1, temporal.beta2, temporal.eps,
+			temporal.inv_bc1, temporal.inv_bc2_sqrt);
+		fp32AdamScalar(vz, temporal.motions_m1[3 * idx + 2], temporal.motions_v2[3 * idx + 2], motion_accum.z,
+			temporal.motion_lr, temporal.beta1, temporal.beta2, temporal.eps,
+			temporal.inv_bc1, temporal.inv_bc2_sqrt);
+		temporal.motions[3 * idx + 0] = vx;
+		temporal.motions[3 * idx + 1] = vy;
+		temporal.motions[3 * idx + 2] = vz;
+	}
 
 	shAdamStepGaussian<B>(sh_adam, idx, degree, direction, gradient, color_views, sh_batch_view_stage,
 		step.sh_step, step.inv_bias_correction2_sqrt, step.adam_step);
@@ -441,7 +567,8 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	const uint32_t* __restrict__ clamped_bits, const vec3* __restrict__ campos,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
 	const float* __restrict__ dL_dopacity, const CameraImageIndicesFor<B> image_indices,
-	const __grid_constant__ ShAdamState sh_adam, const __grid_constant__ AdamStep step)
+	const __grid_constant__ ShAdamState sh_adam, const __grid_constant__ AdamStep step,
+	const __grid_constant__ Temporal4DArgs temporal)
 {
 	if (pair_overflow::overflowed())
 		return;
@@ -457,29 +584,34 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 			visible_views |= (unsigned int)gaussianVisible(visibility_filter_bits + v * visibilityWords(P), idx) << v;
 	}
 	float3 mean = {0.0f, 0.0f, 0.0f};
+	float t_c = 0.0f, t_s = 0.0f;
+	float3 vel = {0.0f, 0.0f, 0.0f};
 	const auto covariance = computeCov2DAndStep<B>(idx, P, visible_views, means, scales,
-		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, image_indices, step, mean);
-	computeColorFromSHAndStep<B>(idx, P, visible_views, mean, covariance, degree, sh_rest, clamped_bits,
-		campos, dL_dmean2D_conic_color, dL_dopacity, image_indices, sh_adam, step);
+		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, image_indices, step, temporal,
+		mean, t_c, t_s, vel);
+	computeColorFromSHAndStep<B>(idx, P, visible_views, mean, t_c, t_s, vel, covariance, degree, sh_rest, clamped_bits,
+		campos, dL_dmean2D_conic_color, dL_dopacity, image_indices, sh_adam, step, temporal);
 }
 
 void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 	const unsigned int* visibility_filter_bits, const vec3* scales, const vec4* rotations, int width, int height,
-	const float* tan_fovx, const float* tan_fovy, const float* viewmatrix, const signed char* sh_rest,
-	const uint32_t* clamped_bits, const vec3* campos, const Mean2DConicColorGrad* dL_dmean2D_conic_color,
-	const float2* dL_dmean2D_abs, const float* dL_dopacity, const CameraImageIndices& image_indices,
-	const ShAdamState& sh, const AdamStep& step, cudaStream_t stream, launch_graph::List* record)
+	const float* tan_fovx, const float* tan_fovy, const float* cx, const float* cy, const float* viewmatrix,
+	const signed char* sh_rest, const uint32_t* clamped_bits, const vec3* campos,
+	const Mean2DConicColorGrad* dL_dmean2D_conic_color, const float2* dL_dmean2D_abs, const float* dL_dopacity,
+	const CameraImageIndices& image_indices, const ShAdamState& sh, const AdamStep& step,
+	const Temporal4DArgs& temporal, cudaStream_t stream, launch_graph::List* record)
 {
 	dispatchBatch<1>(B, [&](auto b) {
 		constexpr int batch = decltype(b)::value;
 		BatchIntrinsics<batch> intrinsics;
 		for (int v = 0; v < batch; ++v)
-			intrinsics.view[v] = viewIntrinsics(width, height, tan_fovx[v], tan_fovy[v]);
+			intrinsics.view[v] = viewIntrinsics(width, height, tan_fovx[v], tan_fovy[v],
+				cx != nullptr ? cx[v] : -1.0f, cy != nullptr ? cy[v] : -1.0f);
 		launch_graph::launchOrRecord(stream, record, preprocessAndStepCUDA<batch>, dim3(blocksFor(P, kShBatchThreads)),
 			dim3(kShBatchThreads), shBatchStageBytes(batch),
 			P, degree, means, visibility_filter_bits, scales, rotations,
 			intrinsics, viewmatrix, sh_rest, clamped_bits, campos, dL_dmean2D_conic_color, dL_dmean2D_abs,
-			dL_dopacity, CameraImageIndicesFor<batch>(image_indices), sh, step);
+			dL_dopacity, CameraImageIndicesFor<batch>(image_indices), sh, step, temporal);
 	});
 }
 

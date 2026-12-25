@@ -381,6 +381,14 @@ __device__ __forceinline__ void writeAnalyticSplitChild(
 	a.dc_storage[dst] = a.dc_storage[pidx];
 	const float new_opacity = childOpacityLogit(a.opacity_storage[pidx], a.structure_child_opacity_scale);
 	a.opacity_storage[dst] = new_opacity;
+	if (a.t_center_storage != nullptr)
+	{
+		a.t_center_storage[dst] = a.t_center_storage[pidx];
+		a.t_scale_storage[dst] = a.t_scale_storage[pidx];
+		a.motions_storage[dst * 3 + 0] = a.motions_storage[pidx * 3 + 0];
+		a.motions_storage[dst * 3 + 1] = a.motions_storage[pidx * 3 + 1];
+		a.motions_storage[dst * 3 + 2] = a.motions_storage[pidx * 3 + 2];
+	}
 }
 
 template <bool FULL_GRID>
@@ -489,6 +497,14 @@ __global__ void __launch_bounds__(kLongAxisSplitThreads) longAxisSplitCUDA(const
 	}
 	storeRotation(a.rotation_raw, child_gaussian, parent_rotation);
 	a.dc[child_gaussian] = a.dc[pidx];
+	if (a.t_center != nullptr)
+	{
+		a.t_center[child_gaussian] = a.t_center[pidx];
+		a.t_scale[child_gaussian] = a.t_scale[pidx];
+		a.motions[child_gaussian * 3 + 0] = a.motions[pidx * 3 + 0];
+		a.motions[child_gaussian * 3 + 1] = a.motions[pidx * 3 + 1];
+		a.motions[child_gaussian * 3 + 2] = a.motions[pidx * 3 + 2];
+	}
 }
 
 __device__ __forceinline__ bool shouldPruneByOpacityOrScale(
@@ -747,6 +763,7 @@ void longAxisSplit(const long long* parents_count, const long long capacity, con
 	const int n_old, const float densify_child_shrink, const float densify_child_opacity_scale,
 	const float densify_child_offset, float* xyz,
 	float* scaling_raw, float* rotation_raw, float* dc, float* opacity_raw,
+	float* t_center, float* t_scale, float* motions,
 	const DensifyProbeArgs& probes, int* slot,
 	const long long probe_used, const cudaStream_t stream)
 {
@@ -768,7 +785,7 @@ void longAxisSplit(const long long* parents_count, const long long capacity, con
 		LongAxisSplitArgs{parents_count, capacity, split_indices, n_old,
 		log_long_axis_scale, log_other_axis_scale, densify_child_opacity_scale, densify_child_offset, xyz, scaling_raw,
 		(vec4*)rotation_raw, (float3*)dc,
-		opacity_raw, split_blocks, probes, divisor((uint32_t)probe_windows), slot, probe_used});
+		opacity_raw, t_center, t_scale, motions, split_blocks, probes, divisor((uint32_t)probe_windows), slot, probe_used});
 }
 
 

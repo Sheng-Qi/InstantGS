@@ -50,9 +50,40 @@ __host__ __device__ __forceinline__ size_t opacityOffset(const int B, const int 
 }
 __host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P)
 {
-	return opacityOffset(B, P) + (size_t)P;
+	return opacityOffset(B, P) + (size_t)B * (size_t)P;
 }
 }
+
+struct SpatialBg
+{
+	const uint8_t* ptr[kMaxBatchViews] = {};
+};
+
+struct Temporal4DArgs
+{
+	float* t_center = nullptr;
+	float* t_scale = nullptr;
+	float* motions = nullptr;
+	float* t_center_m1 = nullptr;
+	float* t_center_v2 = nullptr;
+	float* t_scale_m1 = nullptr;
+	float* t_scale_v2 = nullptr;
+	float* motions_m1 = nullptr;
+	float* motions_v2 = nullptr;
+	float timestamps[kMaxBatchViews] = {};
+	float t_center_lr = 0.0f;
+	float t_scale_lr = 0.0f;
+	float motion_lr = 0.0f;
+	float beta1 = 0.9f;
+	float beta2 = 0.999f;
+	float eps = 1e-8f;
+	float inv_bc1 = 1.0f;
+	float inv_bc2_sqrt = 1.0f;
+	float t_scale_min = -1e9f;
+	float t_scale_weight = 0.0f;
+	float reg_opacity_weight = 0.0f;
+	int sparse = 1;
+};
 
 namespace CudaRasterizer
 {
@@ -91,7 +122,7 @@ namespace CudaRasterizer
 	void prewarmForward(int views, const LoadScratch& scratch);
 	void prewarmBackward(int device, int views, bool abs_grad, bool statistics);
 	void prewarmEntropy();
-	void setRenderBackground(int device, float red, float green, float blue);
+	void setRenderBackground(int device, float red, float green, float blue, bool force_background = false);
 
 	void clearProjectedGrads(int B, int P, const unsigned int* visibility_filter_bits, float* projected_grads,
 		float2* dL_dmean2D_abs, int* entropy_counts, int* entropy_reset, float* entropy_reciprocals,
@@ -109,6 +140,9 @@ namespace CudaRasterizer
 			const float* tan_fovy;
 			CameraImageIndices image_indices;
 			float depth_scale = 0.0f;
+			const float* cx = nullptr;
+			const float* cy = nullptr;
+			const float* timestamps = nullptr;
 		};
 
 		struct GaussianInputs
@@ -121,12 +155,16 @@ namespace CudaRasterizer
 			const float* scales;
 			const float* rotations;
 			float compact_box_mult;
+			const float* t_center = nullptr;
+			const float* t_scale = nullptr;
+			const float* motions = nullptr;
 		};
 
 		struct ImageSettings
 		{
 			int width, height;
 			const float* background;
+			SpatialBg spatial_bg{};
 		};
 
 		template <typename Buffer>
@@ -162,8 +200,8 @@ namespace CudaRasterizer
 			int sort_capacity, int bucket_word, const unsigned int* visibility_filter_bits, StateBuffers<char*> buffers,
 			const __half2* out_color, const uint32_t* dL_dpixels_px2, float* dL_dmean2D_conic_color,
 			float* dL_dmean2D_abs, float* dL_dopacity, float* cov2D_depth, int pair_slot,
-			const ShAdamState& sh, const AdamStep& step, uint32_t freq_transmittance_gate, int device,
-			cudaStream_t stream, launch_graph::List* record);
+			const ShAdamState& sh, const AdamStep& step, const Temporal4DArgs& temporal,
+			uint32_t freq_transmittance_gate, int device, cudaStream_t stream, launch_graph::List* record);
 
 		template <FORWARD::Variant VARIANT>
 		static void fillBackground(int width, int height, const float* background, void* out_color, cudaStream_t stream);

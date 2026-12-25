@@ -170,16 +170,32 @@ void bindScene(py::module_& raster)
   py::class_<Camera>(raster, "Camera")
     .def(py::init([](int64_t uid, int height, int width, const at::Tensor& view, const at::Tensor& center,
                      at::Tensor rotation, float tx, float ty, at::Tensor image_stack, int64_t image_index,
-                     at::Tensor target) {
+                     at::Tensor target, float cx, float cy, int valid_height, int valid_width, float timestamp,
+                     std::optional<at::Tensor> bg_image, std::optional<at::Tensor> fg_mask, bool use_mask_composite) {
       return Camera{uid, height, width, view.contiguous(), center.contiguous(), std::move(rotation),
-                    tx, ty, ImageStackIndex{std::move(image_stack), image_index}, std::move(target)};
-    }))
+                    tx, ty, ImageStackIndex{std::move(image_stack), image_index}, std::move(target),
+                    cx, cy, valid_height, valid_width, timestamp,
+                    bg_image ? bg_image->contiguous() : at::Tensor{},
+                    fg_mask ? fg_mask->contiguous() : at::Tensor{},
+                    use_mask_composite};
+    }),
+    py::arg("uid"), py::arg("height"), py::arg("width"), py::arg("view"), py::arg("center"),
+    py::arg("rotation"), py::arg("tx"), py::arg("ty"), py::arg("image_stack"), py::arg("image_index"),
+    py::arg("target"), py::arg("cx") = -1.0f, py::arg("cy") = -1.0f,
+    py::arg("valid_height") = -1, py::arg("valid_width") = -1, py::arg("timestamp") = 0.0f,
+    py::arg("bg_image") = std::nullopt, py::arg("fg_mask") = std::nullopt,
+    py::arg("use_mask_composite") = false)
     .def_readonly("uid", &Camera::uid)
     .def_readonly("world_view_transform", &Camera::world_view_transform)
     .def_readonly("camera_center", &Camera::camera_center)
     .def_readonly("view_rotation", &Camera::view_rotation)
     .def_readonly("tanfovx", &Camera::tanfovx)
     .def_readonly("tanfovy", &Camera::tanfovy)
+    .def_readonly("cx", &Camera::cx)
+    .def_readonly("cy", &Camera::cy)
+    .def_readonly("valid_height", &Camera::valid_height)
+    .def_readonly("valid_width", &Camera::valid_width)
+    .def_readonly("timestamp", &Camera::timestamp)
     .def_property_readonly("image_stack", [](const Camera& camera) { return camera.image_stack_index.first; })
     .def_property_readonly("image_index", [](const Camera& camera) { return camera.image_stack_index.second; })
     .def_readonly("original_image", &Camera::target);
@@ -188,7 +204,10 @@ void bindScene(py::module_& raster)
     .def_readonly("opacity", &GaussianParameters::opacity)
     .def_readonly("scaling", &GaussianParameters::scaling)
     .def_readonly("rotation", &GaussianParameters::rotation)
-    .def_readonly("dc", &GaussianParameters::dc);
+    .def_readonly("dc", &GaussianParameters::dc)
+    .def_readonly("t_center", &GaussianParameters::t_center)
+    .def_readonly("t_scale", &GaussianParameters::t_scale)
+    .def_readonly("motions", &GaussianParameters::motions);
 }
 
 void bindCameraUpload(py::module_& camera_upload)

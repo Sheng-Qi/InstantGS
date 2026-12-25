@@ -159,6 +159,9 @@ struct DensifyAndSplitArgs
 	vec4* rotation_storage;
 	float3* dc_storage;
 	float* opacity_storage;
+	float* t_center_storage;
+	float* t_scale_storage;
+	float* motions_storage;
 	int* probe_slot;
 	float structure_child_scale_power;
 	float structure_child_opacity_scale;
@@ -179,6 +182,9 @@ struct LongAxisSplitArgs
 	vec4* rotation_raw;
 	float3* dc;
 	float* opacity_raw;
+	float* t_center;
+	float* t_scale;
+	float* motions;
 	unsigned int split_blocks;
 	DensifyProbeArgs probes;
 	Divisor probe_windows;
@@ -236,6 +242,7 @@ void densifyAndSplit(long long children, const DensifyAndSplitArgs& args, cudaSt
 void longAxisSplit(const long long* parents_count, long long capacity, const long long* split_indices, int n_old,
 	float densify_child_shrink, float densify_child_opacity_scale, float densify_child_offset, float* xyz,
 	float* scaling_raw, float* rotation_raw, float* dc, float* opacity_raw,
+	float* t_center, float* t_scale, float* motions,
 	const DensifyProbeArgs& probes, int* slot, long long probe_used, cudaStream_t stream);
 void pruneMask(const PruneMaskArgs<AllGaussians>& args, cudaStream_t stream);
 void markSurvivors(const PruneMaskArgs<DensifyGaussians>& args, cudaStream_t stream);

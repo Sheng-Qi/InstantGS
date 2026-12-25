@@ -36,12 +36,24 @@ struct TrainingSceneArgs
 	at::Tensor background;
 	float compact_box_mult = 0.0f;
 	at::Tensor geomBuffer, binningBuffer, imgBuffer, sampleBuffer, projectedGradBuffer, cov2D_depth_buffer;
+	// Optional 4D dynamic Gaussian bindings (aliases into TrainingStorage).
+	at::Tensor t_center, t_scale, motions;
+	at::Tensor t_center_m1, t_center_v2;
+	at::Tensor t_scale_m1, t_scale_v2;
+	at::Tensor motions_m1, motions_v2;
+	float t_center_lr = 0.0f, t_scale_lr = 0.0f, motion_lr = 0.0f;
+	float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
+	float t_scale_min = -1e9f, t_scale_weight = 0.0f, reg_opacity_weight = 0.0f;
 };
 
 struct TrainingDrawArgs
 {
 	at::Tensor viewmatrix, campos;
 	std::vector<float> tan_fovx, tan_fovy;
+	std::vector<float> cx, cy, timestamps;
+	std::vector<int> valid_heights, valid_widths;
+	std::vector<at::Tensor> bg_images, fg_masks;
+	uint32_t mask_composite_bits = 0u;
 	std::vector<int64_t> image_indices;
 	int image_height = 0;
 	int image_width = 0;

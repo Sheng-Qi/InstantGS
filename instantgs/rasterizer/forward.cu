@@ -129,10 +129,10 @@ __device__ __forceinline__ bool offTileGridForCovariance(
 }
 
 __device__ __forceinline__ float2 projectToPixel(const float3 p_view, const float inv_z,
-	const ViewIntrinsics& intrinsics, const float2 image_centre)
+	const ViewIntrinsics& intrinsics)
 {
-	return {fmaf(intrinsics.focal_x * p_view.x, inv_z, image_centre.x),
-		fmaf(intrinsics.focal_y * p_view.y, inv_z, image_centre.y)};
+	return {fmaf(intrinsics.focal_x * p_view.x, inv_z, intrinsics.cx),
+		fmaf(intrinsics.focal_y * p_view.y, inv_z, intrinsics.cy)};
 }
 
 template <typename SplatIndex>
@@ -159,11 +159,14 @@ struct PreprocessArgs
 	const float* viewmatrix;
 	const vec3* cam_pos;
 	float compact_box_mult;
-	float2 image_centre;
 	float2 last_pixel;
 	OffGridBounds off_grid;
 	ViewIntrinsics intrinsics[kMaxBatchViews];
 	CameraImageIndices image_indices;
+	const float* t_center;
+	const float* t_scale;
+	const float* motions;
+	float timestamps[kMaxBatchViews];
 	Mean2DConicOpacity* means2D_conic_opacity;
 	RGBOpacity* rgb_opacity;
 	dim3 grid;
@@ -281,13 +284,28 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 		a.tiles_touched[splat] = 0;
 
 	const float* const point = a.orig_points + 3 * idx;
-	const float3 p_orig = {point[0], point[1], point[2]};
+	float3 p_orig = {point[0], point[1], point[2]};
+	float trbf = 1.0f;
+	if (a.t_center != nullptr)
+	{
+		const float dt = a.timestamps[cam] - a.t_center[idx];
+		const float inv_ts = exp2Approx(-a.t_scale[idx] * kLog2e);
+		const float dt_s = dt * inv_ts;
+		const float dt_s2 = dt_s * dt_s;
+		if (dt_s2 > 6.5f)
+			return false;
+		trbf = exp2Approx(-dt_s2 * kLog2e);
+		const float* const vel = a.motions + 3 * idx;
+		p_orig.x = fmaf(dt, vel[0], p_orig.x);
+		p_orig.y = fmaf(dt, vel[1], p_orig.y);
+		p_orig.z = fmaf(dt, vel[2], p_orig.z);
+	}
 	float3 p_view;
 	if (!inFrontOfNearPlane(p_orig, view, p_view))
 		return false;
 
 	const float inv_z = rcpApprox(p_view.z);
-	float2 point_image = projectToPixel(p_view, inv_z, intrinsics, a.image_centre);
+	float2 point_image = projectToPixel(p_view, inv_z, intrinsics);
 
 	const vec3 scale = activateScale(a.scales[idx]);
 	bool centre_off = false;
@@ -308,7 +326,7 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 	float3 conic = { cov.z * det_inv, -cov.y * det_inv, cov.x * det_inv };
 
 	const float unfiltered_determinant = cov.w;
-	const __half opacity_h = __float2half_rn(sigmoidApprox(opacity_raw) * sqrtApprox(unfiltered_determinant * det_inv));
+	const __half opacity_h = __float2half_rn(sigmoidApprox(opacity_raw) * trbf * sqrtApprox(unfiltered_determinant * det_inv));
 	const Mean2DConicOpacity mean2D_conic_opacity = packConicOpacity(point_image, conic, opacity_h);
 	const float4 con_o = negatedConicOpacity(mean2D_conic_opacity);
 	const auto geometry = prepareTileWalk(mean2D_conic_opacity.xy, con_o, a.grid, a.compact_box_mult, a.last_pixel);
@@ -552,14 +570,18 @@ void FORWARD::preprocess(
 		reinterpret_cast<const vec4*>(scene.rotations), scene.opacities,
 		reinterpret_cast<const vec3*>(scene.dc), scene.sh_rest, clamped_bits,
 		cams.viewmatrix, reinterpret_cast<const vec3*>(cams.campos), scene.compact_box_mult,
-		make_float2(0.5f * (float)(W - 1), 0.5f * (float)(H - 1)),
 		lastPixelCentre(W, H), offGridBounds(out.grid, scene.compact_box_mult), {}, cams.image_indices,
+		scene.t_center, scene.t_scale, scene.motions, {},
 		out.means2D_conic_opacity, out.rgb_opacity,
 		out.grid, out.tiles_touched, out.cov2D_depth, out.visibility_filter_bits,
 		out.point_list_keys_ids_unsorted, out.emit_counter, out.emit_cap, out.depth_scale, out.packed_begin_bit,
 		out.large_splat_list, out.counted_large_cap, divisor(B)};
 	for (int v = 0; v < B; ++v)
-		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v]);
+	{
+		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v],
+			cams.cx != nullptr ? cams.cx[v] : -1.0f, cams.cy != nullptr ? cams.cy[v] : -1.0f);
+		args.timestamps[v] = cams.timestamps != nullptr ? cams.timestamps[v] : 0.0f;
+	}
 	const PreprocessKernel kernel = batch
 		? (emit ? preprocessCUDA<true, true> : preprocessCUDA<false, true>)
 		: (emit ? preprocessCUDA<true, false> : preprocessCUDA<false, false>);
@@ -1014,6 +1036,7 @@ struct TilePixel
 	float2 position;
 	bool inside;
 	uint32_t state, color;
+	uint32_t cam_id, pix_id;
 };
 
 template <bool TRAINING, bool CAMERA_BATCH>
@@ -1030,7 +1053,7 @@ __device__ __forceinline__ TilePixel tilePixel(
 	const uint32_t color = CAMERA_BATCH
 		? cam_id * NUM_CHANNELS * colorPlanePixels<TRAINING>(W, H) + color_id : color_id;
 	const uint32_t state = CAMERA_BATCH ? cam_id * colorPlanePixels<TRAINING>(W, H) + color_id : color_id;
-	return {{ (float)pix.x, (float)pix.y }, pix.x < W && pix.y < H, state, color};
+	return {{ (float)pix.x, (float)pix.y }, pix.x < W && pix.y < H, state, color, cam_id, pix_id};
 }
 
 __device__ __forceinline__ void writeBucketTiles(
@@ -1082,12 +1105,16 @@ __device__ __forceinline__ void storeRender(ForwardPixel<VARIANT>* __restrict__ 
 template <ForwardVariant VARIANT>
 __device__ __forceinline__ void storePixel(ForwardPixel<VARIANT>* __restrict__ out_color,
 	const uint32_t color_plane, const uint32_t color_pix_id, const float total[NUM_CHANNELS], const float T,
-	const float* __restrict__ bg_color)
+	const float* __restrict__ bg_color, const uint8_t* __restrict__ bg_img, const uint32_t bg_plane,
+	const uint32_t pix_id)
 {
 	float c[NUM_CHANNELS];
 	#pragma unroll
 	for (int ch = 0; ch < NUM_CHANNELS; ch++)
-		c[ch] = total[ch] * kHalfColorInvScale + T * bg_color[ch];
+	{
+		const float bg = bg_img != nullptr ? byteToNormalized(bg_img[ch * bg_plane + pix_id]) : bg_color[ch];
+		c[ch] = total[ch] * kHalfColorInvScale + T * bg;
+	}
 	__half color[NUM_CHANNELS];
 	roundRGB(c, color);
 	storeRender<VARIANT>(out_color, color_plane, color_pix_id, color);
@@ -1099,14 +1126,15 @@ template <ForwardVariant VARIANT>
 __device__ __forceinline__ uint32_t storeTile(const cg::thread_block& block, const bool inside, uint32_t last,
 	const float (&total)[3], const float T, uint32_t* __restrict__ n_contrib, const uint32_t state_pix_id,
 	ForwardPixel<VARIANT>* __restrict__ out_color, const uint32_t color_plane,
-	const uint32_t color_pix_id, const float* __restrict__ bg_color,
+	const uint32_t color_pix_id, const float* __restrict__ bg_color, const uint8_t* __restrict__ bg_img,
+	const uint32_t bg_plane, const uint32_t pix_id,
 	typename BlockReduce::TempStorage& temp_storage, uint32_t* __restrict__ max_contrib, const uint32_t tile_id)
 {
 	if (inside)
 	{
 		if constexpr (kStoresTraining<VARIANT>)
 			n_contrib[state_pix_id] = last;
-		storePixel<VARIANT>(out_color, color_plane, color_pix_id, total, T, bg_color);
+		storePixel<VARIANT>(out_color, color_plane, color_pix_id, total, T, bg_color, bg_img, bg_plane, pix_id);
 	}
 	else
 		last = 0u;
@@ -1250,14 +1278,15 @@ __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_spli
 	uint2* __restrict__ sampled_T_ar, const int bucket_shift, const int tile_split_len,
 	const int W, const int H, const TileGrid tiles, const Mean2DConicOpacity* __restrict__ means2D_conic_opacity,
 	const RGBOpacity* __restrict__ rgb_opacity, uint32_t* __restrict__ n_contrib, uint32_t* __restrict__ max_contrib,
-	const float* __restrict__ bg_color, ForwardPixel<VARIANT>* __restrict__ out_color, const CollectedSplats collected,
-	typename BlockReduce::TempStorage& temp_storage)
+	const float* __restrict__ bg_color, const SpatialBg& spatial_bg, ForwardPixel<VARIANT>* __restrict__ out_color,
+	const CollectedSplats collected, typename BlockReduce::TempStorage& temp_storage)
 {
 	constexpr bool TRAINING = kStoresTraining<VARIANT>;
 	constexpr bool CAMERA_BATCH = VARIANT == ForwardVariant::kTrainingBatch;
 	auto block = cg::this_thread_block();
 	const uint32_t local_pixel_id = block.thread_rank();
 	const uint32_t color_plane = colorPlanePixels<TRAINING>(W, H);
+	const uint32_t bg_plane = (uint32_t)W * (uint32_t)H;
 	const uint32_t bucket_mask = TRAINING ? FORWARD::bucketMask(bucket_shift) : 0u;
 	__shared__ uint32_t s_tile, s_first_tile_split, s_tile_split, s_slot_begin, s_last_tile_split, s_work;
 	__shared__ int2 s_span;
@@ -1280,7 +1309,7 @@ __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_spli
 		const uint2 range = ranges[tile_id];
 		const int tile_split_begin = s_span.x;
 		const int tile_split_end = s_span.y;
-		const auto [pixf, inside, state_pix_id, color_pix_id] =
+		const auto [pixf, inside, state_pix_id, color_pix_id, cam_id, pix_id] =
 			tilePixel<TRAINING, CAMERA_BATCH>(tile_id, tiles, W, H, local_pixel_id);
 
 		const bool last_tile_split = s_last_tile_split != 0u;
@@ -1348,7 +1377,8 @@ __device__ __noinline__ void renderTileSplits(const FORWARD::TileSplit tile_spli
 			if constexpr (TRAINING)
 				last = packContributor(last, last_T);
 			last = storeTile<VARIANT>(block, inside, last, total, T, n_contrib, state_pix_id, out_color,
-				color_plane, color_pix_id, bg_color, temp_storage, max_contrib, tile_id);
+				color_plane, color_pix_id, bg_color, spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u], bg_plane, pix_id,
+				temp_storage, max_contrib, tile_id);
 			if constexpr (TRAINING)
 				writeBucketTiles(block, tile_id, range, firstBucket(per_tile_bucket_offset, tile_id),
 					bucket_shift, last, bucket_to_tile);
@@ -1381,13 +1411,14 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 	uint2* __restrict__ sampled_T_ar, const int W, const int H, const TileGrid& tiles,
 	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const RGBOpacity* __restrict__ rgb_opacity,
 	uint32_t* __restrict__ n_contrib, uint32_t* __restrict__ max_contrib, const float* __restrict__ bg_color,
-	ForwardPixel<VARIANT>* __restrict__ out_color, const CollectedSplats collected,
+	const SpatialBg& spatial_bg, ForwardPixel<VARIANT>* __restrict__ out_color, const CollectedSplats collected,
 	typename BlockReduce::TempStorage& temp_storage)
 {
 	constexpr bool TRAINING = kStoresTraining<VARIANT>;
 	constexpr bool CAMERA_BATCH = VARIANT == ForwardVariant::kTrainingBatch;
 	const uint32_t local_pixel_id = block.thread_rank();
 	const uint32_t color_plane = colorPlanePixels<TRAINING>(W, H);
+	const uint32_t bg_plane = (uint32_t)W * (uint32_t)H;
 
 	const uint2 range = ranges[tile_id];
 	const uint32_t tile_split_first = __ldg(tile_split.tile_split_first + tile_id);
@@ -1395,7 +1426,7 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 		return;
 	const int bucket_shift = (int)FORWARD::bucketWordShift(tile_split_first);
 	const uint32_t bucket_mask = TRAINING ? FORWARD::bucketMask(bucket_shift) : 0u;
-	const auto [pixf, inside, state_pix_id, color_pix_id] =
+	const auto [pixf, inside, state_pix_id, color_pix_id, cam_id, pix_id] =
 		tilePixel<TRAINING, CAMERA_BATCH>(tile_id, tiles, W, H, local_pixel_id);
 	bool done = !inside;
 	uint32_t first_bucket = 0;
@@ -1414,7 +1445,8 @@ __device__ __forceinline__ void renderTile(const cg::thread_block& block, const 
 		TRAINING ? packContributor(px.last_contributor, px.T()) : px.last_contributor, total,
 		__half2float(px.T()) * kHalfColorInvScale, n_contrib, state_pix_id,
 		out_color, color_plane, color_pix_id,
-		bg_color, temp_storage, max_contrib, tile_id);
+		bg_color, spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u], bg_plane, pix_id,
+		temp_storage, max_contrib, tile_id);
 	if constexpr (TRAINING)
 		writeBucketTiles(block, tile_id, range, first_bucket, bucket_shift, last, bucket_to_tile);
 }
@@ -1427,7 +1459,8 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 	uint2* __restrict__ sampled_T_ar, int W, int H, const __grid_constant__ TileGrid tiles,
 	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const RGBOpacity* __restrict__ rgb_opacity,
 	uint32_t* __restrict__ n_contrib, uint32_t* __restrict__ max_contrib, const float* __restrict__ bg_color,
-	ForwardPixel<VARIANT>* __restrict__ out_color, const __grid_constant__ FORWARD::TileOrderTable tile_order)
+	const __grid_constant__ SpatialBg spatial_bg, ForwardPixel<VARIANT>* __restrict__ out_color,
+	const __grid_constant__ FORWARD::TileOrderTable tile_order)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t linear_block = block.group_index().x;
@@ -1440,7 +1473,8 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 	if ((int)linear_block >= tile_split.num_workers)
 		renderTile<VARIANT>(block, orderedTile(linear_block - (uint32_t)tile_split.num_workers, tile_order),
 			tile_split, ranges, point_list, per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, W, H, tiles,
-			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, out_color, collected, temp_storage);
+			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, spatial_bg, out_color, collected,
+			temp_storage);
 	else
 	{
 		const uint32_t tile_splits = min(*tile_split.tile_split_count, tile_split.tile_split_cap);
@@ -1450,20 +1484,20 @@ renderCUDA(const FORWARD::TileSplit tile_split, const uint2* __restrict__ ranges
 		renderTileSplits<VARIANT>(tile_split, tile_splits, ranges, point_list,
 			per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, (int)image_plan.y, (int)image_plan.x,
 			W, H, tiles, means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib,
-			bg_color, out_color, collected, temp_storage);
+			bg_color, spatial_bg, out_color, collected, temp_storage);
 	}
 }
 
 void FORWARD::render(const dim3 grid, dim3 block, Variant variant, const TileSplit& tile_split, const uint2* ranges,
 	const uint32_t* point_list, const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile, uint2* sampled_T_ar,
 	int W, int H, const Mean2DConicOpacity* means2D_conic_opacity, const RGBOpacity* rgb_opacity, uint32_t* n_contrib,
-	uint32_t* max_contrib, const float* bg_color, void* out_color, const TileOrderTable& tile_order,
-	cudaStream_t stream, launch_graph::List* record)
+	uint32_t* max_contrib, const float* bg_color, SpatialBg spatial_bg, void* out_color,
+	const TileOrderTable& tile_order, cudaStream_t stream, launch_graph::List* record)
 {
 	const auto launch = [&](auto kernel, auto* pixels) {
 		launch_graph::launchOrRecord(stream, record, kernel, grid, block, 0u, tile_split, ranges,
 			point_list, per_tile_bucket_offset, bucket_to_tile, sampled_T_ar, W, H, tileGrid(W, H),
-			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, pixels, tile_order);
+			means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, bg_color, spatial_bg, pixels, tile_order);
 	};
 	switch (variant)
 	{

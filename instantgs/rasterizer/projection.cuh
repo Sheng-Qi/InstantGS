@@ -21,13 +21,16 @@ constexpr float kFrustumGuard = 1.3f;
 
 struct ViewIntrinsics
 {
-	float limx, limy, focal_x, focal_y, inv_tan_fovx, inv_tan_fovy;
+	float limx, limy, focal_x, focal_y, inv_tan_fovx, inv_tan_fovy, cx, cy;
 };
 
-inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy)
+inline ViewIntrinsics viewIntrinsics(const int W, const int H, const float tan_fovx, const float tan_fovy,
+	const float cx = -1.0f, const float cy = -1.0f)
 {
 	return {kFrustumGuard * tan_fovx, kFrustumGuard * tan_fovy, W / (2.0f * tan_fovx), H / (2.0f * tan_fovy),
-		1.0f / tan_fovx, 1.0f / tan_fovy};
+		1.0f / tan_fovx, 1.0f / tan_fovy,
+		cx >= 0.0f ? cx : 0.5f * (float)(W - 1),
+		cy >= 0.0f ? cy : 0.5f * (float)(H - 1)};
 }
 
 struct ProjectedCov

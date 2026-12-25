@@ -183,8 +183,18 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
       sh_adam(gaussians.model.sh), adam_tensors(gaussians.model.adam), adam(gaussians.adam),
       scene_args{parameters.xyz, parameters.opacity, parameters.scaling, parameters.rotation, parameters.dc,
                  parameters.sh_rest, inputs.background, inputs.compact_box_mult, buffers.geom,
-                 buffers.binning, buffers.img, buffers.sample, buffers.projected_grads, buffers.cov_buffer},
-      loss(inputs.loss), downscaled_release_iteration(inputs.schedule.density_plan.downscaled_release_iteration),
+                 buffers.binning, buffers.img, buffers.sample, buffers.projected_grads, buffers.cov_buffer,
+                 gaussians.model.temporal.t_center, gaussians.model.temporal.t_scale, gaussians.model.temporal.motions,
+                 gaussians.model.temporal.t_center_m1, gaussians.model.temporal.t_center_v2,
+                 gaussians.model.temporal.t_scale_m1, gaussians.model.temporal.t_scale_v2,
+                 gaussians.model.temporal.motions_m1, gaussians.model.temporal.motions_v2,
+                 static_cast<float>(storage.t_center_lr), static_cast<float>(storage.t_scale_lr),
+                 static_cast<float>(storage.motion_lr),
+                 static_cast<float>(adam.beta1), static_cast<float>(adam.beta2), static_cast<float>(adam.eps),
+                 static_cast<float>(storage.t_scale_min), static_cast<float>(storage.t_scale_weight),
+                 static_cast<float>(storage.reg_opacity_weight)},
+      loss(inputs.loss), bg_color(inputs.bg_color),
+      downscaled_release_iteration(inputs.schedule.density_plan.downscaled_release_iteration),
       tail(std::move(tail)), sh_degree(inputs.sh_degree), final_sh_degree(inputs.schedule.settings.steps.back().sh_degree),
       execution(static_cast<float>(inputs.extent), freqTransmittanceGate(inputs.freq_transmittance_threshold))
 {
@@ -239,6 +249,15 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     }
     arguments.tan_fovx.push_back(viewpoint_cam.tanfovx);
     arguments.tan_fovy.push_back(viewpoint_cam.tanfovy);
+    arguments.cx.push_back(viewpoint_cam.cx);
+    arguments.cy.push_back(viewpoint_cam.cy);
+    arguments.timestamps.push_back(viewpoint_cam.timestamp);
+    arguments.valid_heights.push_back(viewpoint_cam.valid_height > 0 ? viewpoint_cam.valid_height : height);
+    arguments.valid_widths.push_back(viewpoint_cam.valid_width > 0 ? viewpoint_cam.valid_width : width);
+    arguments.bg_images.push_back(viewpoint_cam.bg_image);
+    arguments.fg_masks.push_back(viewpoint_cam.fg_mask);
+    if (viewpoint_cam.use_mask_composite && viewpoint_cam.fg_mask.defined() && viewpoint_cam.fg_mask.numel() > 0)
+      arguments.mask_composite_bits |= (1u << (targets.size()));
     targets.push_back(viewpoint_cam.target);
     if (freq_cameras) {
       const uint64_t draw_index = static_cast<uint64_t>(step) * kMaxBatchViews + freq_cameras->seed_hashes.size();
@@ -322,7 +341,11 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
   const auto draws = trainingDrawPlan(
       std::move(inputs.batches), std::move(inputs.cameras), std::move(inputs.stacked), settings);
   const auto device = c10::cuda::current_device();
-  CudaRasterizer::setRenderBackground(device, r, g, b);
+  bool has_spatial_bg = false;
+  for (const auto& cam : draws.selected_cameras)
+    if (cam.bg_image.defined() && cam.bg_image.numel() > 0)
+      has_spatial_bg = true;
+  CudaRasterizer::setRenderBackground(device, r, g, b, has_spatial_bg);
   CudaRasterizer::prepareTrainingRoutes(device, draws.variants);
   TORCH_CHECK(statisticsWindowsFit(draws, density_plan), "statistics window must be below 65536 views, got more");
   constexpr double kEmaResidualBudget = 256.0;

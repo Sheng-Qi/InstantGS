@@ -202,7 +202,7 @@ StructureBlurPlan structureBlurPlan(int64_t height, int64_t width, BlurWeights& 
 StructureCameraGroups groupStructureCameras(const std::vector<CameraDraw>& draws,
 	const std::vector<Camera>& cameras, const IterationSettingsTable& settings)
 {
-	using ImageStackCameras = std::pair<at::Tensor, std::map<int64_t, size_t>>;
+	using ImageStackCameras = std::pair<at::Tensor, std::map<int64_t, std::vector<size_t>>>;
 	std::unordered_map<c10::TensorImpl*, size_t> indices;
 	std::vector<ImageStackCameras> image_stacks;
 	for (const auto& draw : draws)
@@ -214,19 +214,21 @@ StructureCameraGroups groupStructureCameras(const std::vector<CameraDraw>& draws
 			const auto& [image_stack, image_index] = cameras.at(camera).image_stack_index;
 			auto [index, fresh] = indices.try_emplace(image_stack.unsafeGetTensorImpl(), image_stacks.size());
 			if (fresh)
-				image_stacks.emplace_back(image_stack, std::map<int64_t, size_t>());
-			image_stacks[index->second].second.try_emplace(image_index, camera);
+				image_stacks.emplace_back(image_stack, std::map<int64_t, std::vector<size_t>>());
+			auto& cam_list = image_stacks[index->second].second[image_index];
+			if (std::find(cam_list.begin(), cam_list.end(), camera) == cam_list.end())
+				cam_list.push_back(camera);
 		}
 	}
 	StructureCameraGroups groups;
 	for (const auto& [image_stack, image_indices] : image_stacks)
 	{
 		std::vector<int64_t> order;
-		std::vector<size_t> selected;
-		for (const auto& [image_index, camera] : image_indices)
+		std::vector<std::vector<size_t>> selected;
+		for (const auto& [image_index, cam_list] : image_indices)
 		{
 			order.push_back(image_index);
-			selected.push_back(camera);
+			selected.push_back(cam_list);
 		}
 		auto output = at::empty({static_cast<int64_t>(order.size()), image_stack.size(2), image_stack.size(3)},
 			image_stack.options().dtype(at::kHalf));
@@ -257,7 +259,8 @@ StructureTensorCache computeStructureTensors(const StructureCameraGroups& groups
 				plan.bands, plan.wavelength_sq_inv, output.slice(0, start, stop));
 		}
 		for (size_t i = 0; i < cameras.size(); ++i)
-			cache.emplace(cameras[i], output.select(0, i));
+			for (size_t cam : cameras[i])
+				cache.emplace(cam, output.select(0, i));
 	}
 	return cache;
 }

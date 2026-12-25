@@ -85,7 +85,12 @@ void writeShRestPly(const at::Tensor& records, const at::Tensor& columns)
 
 std::pair<at::Tensor, at::Tensor> packModelPly(const GaussianParameters& parameters, int64_t vertex_width)
 {
-  const auto& [xyz, opacity, scaling, rotation, dc, rest] = parameters;
+  const auto& xyz = parameters.xyz;
+  const auto& opacity = parameters.opacity;
+  const auto& scaling = parameters.scaling;
+  const auto& rotation = parameters.rotation;
+  const auto& dc = parameters.dc;
+  const auto& rest = parameters.sh_rest;
   const auto gaussian_count = xyz.size(0);
   auto vertex = at::empty({gaussian_count, vertex_width}, xyz.options().dtype(at::kByte));
   const auto records = shRestRecords(rest.detach());
@@ -148,7 +153,20 @@ GaussianParameters pointCloudParameters(const at::Tensor& host_points, const at:
   auto colors = host_colors.cuda();
   const auto dist2 = meanSquaredNeighborDistance(fused_point_cloud);
   auto [dc, sh_rest, scales, rots, opacities] = STORAGE::CreateFromPcdCUDA(colors, dist2, 1e-7, opacity, sh_c0);
-  return {fused_point_cloud, opacities, scales, rots, dc, sh_rest.slice(0, 0, gaussian_count).detach()};
+  return {fused_point_cloud, opacities, scales, rots, dc, sh_rest.slice(0, 0, gaussian_count).detach(),
+          at::Tensor{}, at::Tensor{}, at::Tensor{}};
+}
+
+GaussianParameters pointCloudParameters4D(const at::Tensor& host_points, const at::Tensor& host_colors,
+    const at::Tensor& host_t_center, const at::Tensor& host_t_scale, const at::Tensor& host_motions,
+    double opacity, double sh_c0)
+{
+  auto p = pointCloudParameters(host_points, host_colors, opacity, sh_c0);
+  const auto n = p.xyz.size(0);
+  p.t_center = host_t_center.to(p.xyz.options()).reshape({n, 1}).contiguous();
+  p.t_scale = host_t_scale.to(p.xyz.options()).reshape({n, 1}).contiguous();
+  p.motions = host_motions.to(p.xyz.options()).reshape({n, 3}).contiguous();
+  return p;
 }
 
 GaussianParameters plyParameters(const at::Tensor& xyz, const at::Tensor& dc, const at::Tensor& rest,
@@ -219,6 +237,9 @@ void bindModelParameters(py::module_& gaussian_model)
   gaussian_model.def("features", &features, py::arg("parameters"), py::kw_only(), py::arg("include_dc"));
   gaussian_model.def("covariance", &covariance);
   gaussian_model.def("point_cloud_parameters", &pointCloudParameters, py::arg("points"), py::arg("colors"),
+                py::kw_only(), py::arg("opacity"), py::arg("sh_c0"));
+  gaussian_model.def("point_cloud_parameters_4d", &pointCloudParameters4D, py::arg("points"), py::arg("colors"),
+                py::arg("t_center"), py::arg("t_scale"), py::arg("motions"),
                 py::kw_only(), py::arg("opacity"), py::arg("sh_c0"));
 }
 

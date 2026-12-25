@@ -22,6 +22,7 @@ struct TrainingStatistics;
 
 void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& cameras,
 	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy,
+	const std::vector<float>& cx, const std::vector<float>& cy,
 	const instantgs::FreqSettings& settings, const TrainingForwardStatistics& forward,
 	const instantgs::GaussianParameters& parameters, const at::Tensor& projected_grads,
 	const at::Tensor& pixel_gradient, const instantgs::TrainingStatistics& statistics, bool probes);

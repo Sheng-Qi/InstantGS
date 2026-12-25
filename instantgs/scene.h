@@ -16,6 +16,15 @@ struct Camera {
   float tanfovx, tanfovy;
   ImageStackIndex image_stack_index;
   at::Tensor target;
+  // Gauss4D extensions: optional per-camera principal point, valid unpadded region, timestamp, spatial bg & fg mask.
+  float cx = -1.0f;
+  float cy = -1.0f;
+  int valid_height = -1;
+  int valid_width = -1;
+  float timestamp = 0.0f;
+  at::Tensor bg_image;
+  at::Tensor fg_mask;
+  bool use_mask_composite = false;
 };
 
 struct ForwardSettings {
@@ -39,6 +48,8 @@ struct ActiveShDegree {
 
 struct GaussianParameters {
   at::Tensor xyz, opacity, scaling, rotation, dc, sh_rest;
+  // Optional 4D dynamic Gaussian attributes (empty tensors for static 3D mode).
+  at::Tensor t_center, t_scale, motions;
 };
 
 struct IterationSettings {

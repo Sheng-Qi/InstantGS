@@ -31,6 +31,7 @@ struct FreqCameraArgs
 	unsigned int seed_hash[2][kFreqMaxViews];
 	int st_H[kFreqMaxViews], st_W[kFreqMaxViews];
 	float tan_fovx[kFreqMaxViews], tan_fovy[kFreqMaxViews];
+	float cx[kFreqMaxViews], cy[kFreqMaxViews];
 };
 
 namespace STATISTICS

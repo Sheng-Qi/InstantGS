@@ -369,7 +369,7 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 	const __half2* __restrict__ out_color, const uint32_t* __restrict__ dL_dpixels_px2,
 	Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, float2* __restrict__ dL_dmean2D_abs,
 	float* __restrict__ dL_dopacity, float* __restrict__ cov2D_depth, const int gaussians_per_camera,
-	const uint32_t maxT_gate, const float pair_inv_scale)
+	const __grid_constant__ SpatialBg spatial_bg, const uint32_t maxT_gate, const float pair_inv_scale)
 {
 	constexpr RenderVariant BASE = withoutBackground(VARIANT);
 	constexpr bool ABS_GRAD = BASE != RenderVariant::kPlain, HAS_COV2D_MAXT = BASE == RenderVariant::kStatistics;
@@ -435,10 +435,8 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 						continue;
 					const TileCamera tile = tileCamera<CAMERA_BATCH>(tile_id, tiles);
 					const uint32_t cam_id = tile.cam;
-					if constexpr (CAMERA_BATCH)
-						if (owner && reduction.opacity != 0.0f)
-							reduction.base = reinterpret_cast<char*>(dL_dopacity)
-								- (size_t)(cam_id * (uint32_t)gaussians_per_camera) * sizeof(float);
+					const uint8_t* const bg_img = spatial_bg.ptr[CAMERA_BATCH ? cam_id : 0u];
+					const uint32_t bg_plane = (uint32_t)W * (uint32_t)H;
 					const uint32_t tile_x = tile.tile_x;
 					const uint32_t tile_y = tile.tile_y;
 					const int x = (int)(tile_x * BLOCK_X + column);
@@ -519,8 +517,7 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 								__pipeline_memcpy_async(&slots[s].mean2D_conic_opacity, &means2D_conic_opacity[g], 16);
 								__pipeline_memcpy_async(&slots[s].appearance, &rgb_opacity[g], 8);
 								slots[s].gid = g;
-								prefetchGaussianReductionLines<ABS_GRAD>(g,
-									g - (int)(cam_id * (uint32_t)gaussians_per_camera), dL_dmean2D_conic_color,
+								prefetchGaussianReductionLines<ABS_GRAD>(g, g, dL_dmean2D_conic_color,
 									dL_dmean2D_abs, dL_dopacity);
 							}
 							__pipeline_commit();
@@ -549,6 +546,8 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 
 						const __half2 inv_T = h2rcp(T_px2);
 						__half2 behind[C];
+						const int py0 = y_base + 2 * p;
+						const bool bg_x_ok = x < W;
 						#pragma unroll
 						for (int ch = 0; ch < C; ++ch)
 						{
@@ -556,8 +555,17 @@ renderCUDA(const BACKWARD::BucketQueue queue, const uint2* __restrict__ ranges, 
 							const __half2 rest = __hfma2(color_word[ch], __float2half2_rn(kHalfColorScale),
 								__hneg2(prefix_px2));
 							if constexpr (BACKGROUND)
+							{
+								uint32_t bg_word = g_render_background_words[ch];
+								if (bg_img != nullptr && bg_x_ok)
+								{
+									const float b0 = py0 < H ? byteToNormalized(bg_img[ch * bg_plane + (uint32_t)py0 * W + x]) : 0.0f;
+									const float b1 = (py0 + 1) < H ? byteToNormalized(bg_img[ch * bg_plane + (uint32_t)(py0 + 1) * W + x]) : 0.0f;
+									bg_word = half2Bits(__floats2half2_rn(b0, b1));
+								}
 								behind[ch] = bitsHalf2((half2Bits(__hmul2(rest, inv_T)) & behind_mask)
-									| (g_render_background_words[ch] & ~behind_mask));
+									| (bg_word & ~behind_mask));
+							}
 							else
 								behind[ch] = half2Masked(__hmul2(rest, inv_T), behind_mask);
 						}
@@ -749,7 +757,6 @@ __global__ void __launch_bounds__(kProjectedGradZeroThreads) zeroVisibleProjecte
 	resetEntropyCounts(entropy_reset, idx == 0);
 	const int words = visibilityWords(P);
 	static_assert(B <= kProjectedGradZeroThreads, "camera counts fit one warp");
-	bool visible_any = false;
 	#pragma unroll
 	for (int cam = 0; cam < B; ++cam)
 	{
@@ -758,12 +765,11 @@ __global__ void __launch_bounds__(kProjectedGradZeroThreads) zeroVisibleProjecte
 			atomicAdd(entropy_counts + cam, __popc(word));
 		if (((word >> (idx & 31)) & 1u) != 0u)
 		{
-			zeroProjectedGradView((unsigned long long)cam * P + idx, projected_grads, dL_dmean2D_abs);
-			visible_any = true;
+			const unsigned long long splat = (unsigned long long)cam * P + idx;
+			zeroProjectedGradView(splat, projected_grads, dL_dmean2D_abs);
+			projected_grads[projected_grads::opacityOffset(B, P) + splat] = 0.f;
 		}
 	}
-	if (visible_any)
-		projected_grads[projected_grads::opacityOffset(B, P) + idx] = 0.f;
 }
 
 __global__ void __launch_bounds__(kMaxBatchViews) computeEntropyReciprocalsCUDA(
@@ -826,7 +832,7 @@ void BACKWARD::render(int B, const uint2* ranges, const uint32_t* point_list,
 	const Mean2DConicOpacity* means2D_conic_opacity, const RGBOpacity* rgb_opacity, const uint32_t* n_contrib,
 	const uint32_t* max_contrib, const __half2* out_color, const uint32_t* dL_dpixels_px2,
 	Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity, float* cov2D_depth,
-	const RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate,
+	SpatialBg spatial_bg, const RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate,
 	cudaStream_t stream, launch_graph::List* record)
 {
 	const unsigned int cap_blocks = blocksFor(buckets.cap, kBucketWarpsPerBlock);
@@ -838,7 +844,7 @@ void BACKWARD::render(int B, const uint2* ranges, const uint32_t* point_list,
 		buckets, ranges, point_list, W, H, tileGrid(W, H), per_tile_bucket_offset, bucket_to_tile, sampled_T_ar,
 		means2D_conic_opacity, rgb_opacity, n_contrib, max_contrib, out_color, dL_dpixels_px2,
 		dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, cov2D_depth, gaussians_per_camera,
-		freq_transmittance_gate, 1.0f / pixelGradientScale(H * W));
+		spatial_bg, freq_transmittance_gate, 1.0f / pixelGradientScale(H * W));
 }
 
 void BACKWARD::loadTrainingKernels(int B, RenderVariant launched_variant)

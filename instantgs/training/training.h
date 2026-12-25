@@ -106,6 +106,7 @@ struct TrainingState {
   MainAdamSteps& adam;
   TrainingSceneArgs scene_args;
   const TrainingLossSettings loss;
+  std::array<float, 3> bg_color;
   int64_t downscaled_release_iteration;
   std::shared_ptr<const EmaSchedule> tail;
   std::vector<TileOrderState> tile_orders;

@@ -25,6 +25,7 @@ struct StructureParents {
 
 struct SplitParameters {
 	at::Tensor xyz, scaling, rotation, dc, opacity;
+	at::Tensor t_center, t_scale, motions;
 };
 
 struct StructureDensifyAndPruneResult {
@@ -74,13 +75,20 @@ struct SplitParameterArgs
 	float* rotation;
 	float* opacity;
 	float* dc;
+	float* t_center;
+	float* t_scale;
+	float* motions;
 };
 
 SplitParameterArgs splitParameterArgs(const SplitParameters& parameters)
 {
+	const bool is_4d = parameters.t_center.defined() && parameters.t_center.numel() > 0;
 	return {parameters.xyz.data_ptr<STORAGE::Parameter>(), parameters.scaling.data_ptr<STORAGE::Parameter>(),
 		parameters.rotation.data_ptr<STORAGE::Parameter>(), parameters.opacity.data_ptr<STORAGE::Parameter>(),
-		parameters.dc.data_ptr<STORAGE::Parameter>()};
+		parameters.dc.data_ptr<STORAGE::Parameter>(),
+		is_4d ? parameters.t_center.data_ptr<STORAGE::Parameter>() : nullptr,
+		is_4d ? parameters.t_scale.data_ptr<STORAGE::Parameter>() : nullptr,
+		is_4d ? parameters.motions.data_ptr<STORAGE::Parameter>() : nullptr};
 }
 
 DensifyProbeArgs densifyProbeArgs(const std::vector<at::Tensor> &probe_tensors)
@@ -366,7 +374,7 @@ StructureEventGather emitStructureChildrenAndSelectSurvivors(
 			(long long*)child_parents.data_ptr<int64_t>(), parents_with_children, parameter_args.xyz,
 			parameter_args.scaling,
 			reinterpret_cast<vec4*>(parameter_args.rotation), reinterpret_cast<float3*>(parameter_args.dc),
-			parameter_args.opacity, slot,
+			parameter_args.opacity, parameter_args.t_center, parameter_args.t_scale, parameter_args.motions, slot,
 			(float)structure_child_scale_power, (float)structure_child_opacity_scale},
 			stream);
 	auto survivor_mask = at::empty({capacity}, bool_opts);
@@ -480,6 +488,7 @@ LongAxisSplitAndPruneResult LongAxisSplitAndPruneCUDA(const at::Tensor& densify_
 		(float)density.densify_child_shrink, (float)density.densify_child_opacity_scale,
 		(float)density.densify_child_offset,
 		parameter_args.xyz, parameter_args.scaling, parameter_args.rotation, parameter_args.dc, parameter_args.opacity,
+		parameter_args.t_center, parameter_args.t_scale, parameter_args.motions,
 		probes, slot, (long long)(has_probe ? probe_used : 0), stream);
 	DENSIFICATION::markSurvivors(PruneMaskArgs<DensifyGaussians>{
 		(int)mask_gaussians, DensifyGaussians{n, count, (long long)capacity}, parameter_args.opacity, parameter_args.scaling,
@@ -634,7 +643,8 @@ void releaseStructureStatistics(TrainingStorage& storage)
 
 SplitParameters splitParameters(const StorageTensors& tensors)
 {
-	return {tensors[kXyz], tensors[kScale], tensors[kRotation], tensors[kDc], tensors[kOpacity]};
+	return {tensors[kXyz], tensors[kScale], tensors[kRotation], tensors[kDc], tensors[kOpacity],
+		tensors[kTCenter], tensors[kTScale], tensors[kMotions]};
 }
 
 void decayOpacity(TrainingStorage& storage, const CompiledDensityEvent& event, double decay, MomentState moment_state)
@@ -685,6 +695,9 @@ StructureGaussians structureDensifyWithCapacityRetry(TrainingStorage& storage, c
 		std::vector<at::Tensor> tensors;
 		for (const auto slot : {kXyz, kDc, kOpacity, kScale, kRotation})
 			tensors.push_back(storage.tensors[slot]);
+		if (storage.is_4d)
+			for (const auto slot : {kTCenter, kTScale, kMotions})
+				tensors.push_back(storage.tensors[slot]);
 		const auto result = StructureDensifyAndPruneCUDA(parents, frequency_stats, counts, lossgrad, probes, capacity,
 				probes ? probe_slots_used : 0, tensors, parameters, slot, event, settings, storage, request);
 		const auto added = result.clones + result.children;

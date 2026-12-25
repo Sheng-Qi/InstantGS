@@ -32,15 +32,33 @@ if not os.environ.get("TORCH_CUDA_ARCH_LIST"):
         sys.exit("compute capability must be at least 8.0, got {}.{}".format(*min(capabilities)))
 
 
+_build_viewer_env = os.environ.get("INSTANTGS_BUILD_VIEWER")
+if _build_viewer_env is not None:
+    BUILD_VIEWER = _build_viewer_env.lower() not in {"0", "false", "no", "off"}
+else:
+    BUILD_VIEWER = bool(shutil.which("glslang")) and any(
+        (Path(d) / "vulkan/vulkan.h").is_file()
+        for d in (prefix / "include", Path("/usr/include"), Path("/usr/local/include"))
+    )
+
+BUILD_IMAGE_LOADER = any(
+    (Path(d) / "libdeflate.h").is_file()
+    for d in (prefix / "include", Path("/usr/include"), Path("/usr/local/include"))
+)
+
+
 class BuildWithViewer(BuildExtension):
-    """One Ninja run compiles the extension and the viewer, which links the same rasterizer objects."""
+    """One Ninja run compiles the extension and (when enabled) the viewer."""
 
     def build_extensions(self):
         root = os.path.abspath(self.build_temp)
-        link = self.compiler.link_shared_object
-        self.compiler.link_shared_object = lambda objects, *args, **options: link(
-            [path for path in objects if not path.startswith(f"{root}/viewer/")], *args, **options)
+        if BUILD_VIEWER:
+            link = self.compiler.link_shared_object
+            self.compiler.link_shared_object = lambda objects, *args, **options: link(
+                [path for path in objects if not path.startswith(f"{root}/viewer/")], *args, **options)
         super().build_extensions()
+        if not BUILD_VIEWER:
+            return
 
         destination = Path(self.build_lib, "instantgs/viewer")
         shared = (f"{viewer}/", "instantgs/rasterizer/", "instantgs/common/")
@@ -57,7 +75,9 @@ class BuildWithViewer(BuildExtension):
 
 package, viewer = Path("instantgs"), Path("viewer")
 context_source, loader_source = package / "interface/context.cpp", package / "interface/image_loader.cpp"
-files = [*package.rglob("*"), *viewer.glob("*"), *viewer.glob("third_party/**/*")]
+files = [*package.rglob("*")]
+if BUILD_VIEWER:
+    files.extend([*viewer.glob("*"), *viewer.glob("third_party/**/*")])
 # Ninja starts jobs in this order: the CUDA files take longest.
 sources = sorted((str(path) for path in files
                   if path.suffix in {".cpp", ".cu"} and path not in (context_source, loader_source)),
@@ -65,15 +85,24 @@ sources = sorted((str(path) for path in files
 headers = sorted(str(path) for path in files if path.suffix in {".h", ".cuh"})
 host_flags = ("-O3", "-D__CUDA_NO_HALF_OPERATORS__", "-D__CUDA_NO_HALF_CONVERSIONS__",
               "-D__CUDA_NO_BFLOAT16_CONVERSIONS__", "-D__CUDA_NO_HALF2_OPERATORS__", "-ffp-contract=off")
+include_dirs = [str(here / package)]
+define_macros = []
+if BUILD_VIEWER:
+    include_dirs.extend([str(here / viewer), str(here / viewer / "third_party/imgui")])
+    define_macros = [("GLFW_INCLUDE_NONE", None), ("IMGUI_IMPL_GLFW_DISABLE_X11", None)]
 extension = CUDAExtension(name="_instantgs", sources=sources,
-    include_dirs=[str(here / path) for path in (package, viewer, viewer / "third_party/imgui")],
-    define_macros=[("GLFW_INCLUDE_NONE", None), ("IMGUI_IMPL_GLFW_DISABLE_X11", None)],
+    include_dirs=include_dirs,
+    define_macros=define_macros,
     depends=headers, extra_compile_args={"nvcc": ["-O3"], "cxx": list(host_flags)})
 context = Extension("instantgs_cuda_context", sources=[str(context_source)], language="c++",
                     include_dirs=list(extension.include_dirs), libraries=["dl"], extra_compile_args=list(host_flags))
-image_loader = Extension("instantgs_image_loader", sources=[str(loader_source)], language="c++",
-                         include_dirs=list(extension.include_dirs), library_dirs=[str(prefix / "lib")],
-                         libraries=["jpeg", "deflate"], extra_compile_args=list(host_flags))
+ext_modules = [extension, context]
+if BUILD_IMAGE_LOADER:
+    image_loader = Extension("instantgs_image_loader", sources=[str(loader_source)], language="c++",
+                             include_dirs=list(extension.include_dirs), library_dirs=[str(prefix / "lib")],
+                             libraries=["jpeg", "deflate"], extra_compile_args=list(host_flags))
+    ext_modules.append(image_loader)
 setup(name="instantgs", packages=["instantgs"],
-      ext_modules=[extension, context, image_loader], scripts=["viewer/instantgs-viewer"],
+      ext_modules=ext_modules,
+      scripts=["viewer/instantgs-viewer"] if BUILD_VIEWER else [],
       cmdclass={"build_ext": BuildWithViewer})

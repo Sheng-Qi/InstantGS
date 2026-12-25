@@ -8,7 +8,7 @@ struct StructureCameraGroups {
 	struct ImageStack {
 		at::Tensor images;
 		std::vector<int64_t> image_indices;
-		std::vector<size_t> cameras;
+		std::vector<std::vector<size_t>> cameras;
 		at::Tensor output;
 	};
 	std::vector<ImageStack> image_stacks;

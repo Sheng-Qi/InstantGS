@@ -77,9 +77,14 @@ void bindTrainingStorage(py::module_& gaussian_model)
   gaussian_model.def("create_training_storage", [](const GaussianParameters& model, const py::object& opt,
       bool structure, bool densification, int64_t capacity, const std::vector<double>& xyz_lr,
       const std::vector<double>& scaling_lr, const std::vector<double>& rotation_lr) {
+    auto opt_double = [&](const char* name, double fallback) {
+      return py::hasattr(opt, name) ? opt.attr(name).cast<double>() : fallback;
+    };
     const StorageSettings settings{opt.attr("probe_split_ratio_threshold").cast<double>(),
         opt.attr("adam_beta1").cast<double>(), opt.attr("adam_beta2").cast<double>(), opt.attr("adam_eps").cast<double>(),
-        opt.attr("feature_lr").cast<double>(), opt.attr("feature_rest_lr").cast<double>(), opt.attr("opacity_lr").cast<double>()};
+        opt.attr("feature_lr").cast<double>(), opt.attr("feature_rest_lr").cast<double>(), opt.attr("opacity_lr").cast<double>(),
+        opt_double("t_center_lr", 0.0), opt_double("t_scale_lr", 0.0), opt_double("motion_lr", 0.0),
+        opt_double("t_scale_min", -1e9), opt_double("t_scale_weight", 0.0), opt_double("reg_opacity_weight", 0.0)};
     return createTrainingStorage(model, settings, {.structure = structure, .densification = densification},
                                  capacity, xyz_lr, scaling_lr, rotation_lr);
   }, py::arg("model"), py::arg("opt"), py::kw_only(), py::arg("structure"), py::arg("densification"),

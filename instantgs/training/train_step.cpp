@@ -31,11 +31,17 @@ void TrainingState::train_step(size_t iteration)
   const int views = targets.size(), channels = targets[0].size(0);
   const int height = targets[0].size(1), width = targets[0].size(2);
   const uint8_t* target_data[kMaxBatchViews];
-  for (int view = 0; view < views; ++view)
+  const uint8_t* fg_mask_data[kMaxBatchViews];
+  for (int view = 0; view < views; ++view) {
     target_data[view] = targets[view].data_ptr<uint8_t>();
+    const auto& mask = camera_batch.draw.fg_masks[view];
+    fg_mask_data[view] = (mask.defined() && mask.numel() > 0) ? mask.data_ptr<uint8_t>() : nullptr;
+  }
   const int loss_record = execution.list.count;
   recordLoss(execution.list.recs[loss_record], reinterpret_cast<const __half2*>(pixels.color_px2.data_ptr()),
-      target_data, reinterpret_cast<__half2*>(pixels.gradient_px2.data_ptr()), views, channels, height, width,
+      target_data, fg_mask_data, camera_batch.draw.valid_heights.data(), camera_batch.draw.valid_widths.data(),
+      camera_batch.draw.mask_composite_bits, bg_color.data(),
+      reinterpret_cast<__half2*>(pixels.gradient_px2.data_ptr()), views, channels, height, width,
       loss.c1, loss.c2, loss.lambda_l1, loss.lambda_dssim, loss.lambda_l2);
   ++execution.list.count;
   logTrainingLoss(execution, call, loss_record, targets, pixels.gradient_px2, pixels.gradient);
@@ -48,6 +54,7 @@ void TrainingState::train_step(size_t iteration)
     const auto forward_statistics = geometryStatistics(context.scene.geomBuffer, context.cov2D_depth, B, P);
     const auto projected_grads = projectedGradTensor(render_pkg.projected_grads, B, P);
     UpdateFreqStatsCUDA(call, *camera_batch.freq_cameras, camera_batch.draw.tan_fovx, camera_batch.draw.tan_fovy,
+        camera_batch.draw.cx, camera_batch.draw.cy,
         freq_settings, forward_statistics, parameters,
         projected_grads, pixels.gradient_px2, statistics, probes);
   }

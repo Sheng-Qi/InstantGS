@@ -74,7 +74,11 @@ enum StorageTensor {
 	kXyz, kDc, kRest, kOpacity, kScale, kRotation,
 	kDensity, kFreqStats, kProbeCount, kProbeLossgrad, kProbeSlot,
 	kXyzMoments, kXyzExponents, kShRest, kShExponents, kOpacityMoments, kOpacityExponents,
-	kScaleMoments, kScaleExponents, kRotationMoments, kRotationExponents, kStorageTensorCount
+	kScaleMoments, kScaleExponents, kRotationMoments, kRotationExponents,
+	// Optional 4D dynamic Gaussian attributes and FP32 Adam moments
+	kTCenter, kTScale, kMotions,
+	kTCenterM1, kTCenterV2, kTScaleM1, kTScaleV2, kMotionsM1, kMotionsV2,
+	kStorageTensorCount
 };
 using StorageTensors = std::array<at::Tensor, kStorageTensorCount>;
 
@@ -169,11 +173,20 @@ struct TrainingStatistics {
 	at::Tensor densification_statistics, freq_stats, probe_count, probe_lossgrad_sum, probe_slot;
 };
 
+struct Temporal4DStorage {
+	at::Tensor t_center, t_scale, motions;
+	at::Tensor t_center_m1, t_center_v2;
+	at::Tensor t_scale_m1, t_scale_v2;
+	at::Tensor motions_m1, motions_v2;
+	bool enabled() const { return t_center.defined() && t_center.numel() > 0; }
+};
+
 struct RasterModelBindings {
 	GaussianParameters parameters;
 	TrainingStatistics statistics;
 	MainAdamTensors adam;
 	ShAdamTensors sh;
+	Temporal4DStorage temporal;
 };
 
 struct TrainingGaussians {
@@ -199,6 +212,9 @@ struct TrainingStorage {
 	RasterModelBindings raster_bindings;
 	at::Tensor optimizer_prune_workspace;
 	bool probes;
+	bool is_4d = false;
+	double t_center_lr = 0.0, t_scale_lr = 0.0, motion_lr = 0.0;
+	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
 	std::map<std::pair<bool, bool>, GatherGroups> gather_groups;
 
 	const GatherGroups& gather(RetainedStatistics retain);
@@ -208,6 +224,8 @@ struct TrainingStorage {
 
 struct StorageSettings {
 	double probe_split_ratio_threshold, adam_beta1, adam_beta2, adam_eps, feature_lr, feature_rest_lr, opacity_lr;
+	double t_center_lr = 0.0, t_scale_lr = 0.0, motion_lr = 0.0;
+	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
 };
 
 std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters& model, const StorageSettings& settings,

@@ -277,10 +277,23 @@ TrainingForwardResult trainingForward(Execution& execution, TrainingCall& call, 
 	const auto order = tileOrder(d.tile_caches, call.tile_cache_states, horizontalTiles(W) * verticalTiles(H), replay);
 	const Rasterizer::Cameras cams = {
 		B, d.viewmatrix.data_ptr<float>(), d.campos.data_ptr<float>(), d.tan_fovx.data(), d.tan_fovy.data(),
-		image_indices, execution.depth_scale};
-	const auto scene = gaussianInputs(P, d.degree, s.means3D, s.dc, s.sh_rest, s.opacity,
+		image_indices, execution.depth_scale,
+		d.cx.empty() ? nullptr : d.cx.data(),
+		d.cy.empty() ? nullptr : d.cy.data(),
+		d.timestamps.empty() ? nullptr : d.timestamps.data()};
+	auto scene = gaussianInputs(P, d.degree, s.means3D, s.dc, s.sh_rest, s.opacity,
 		s.scales, s.rotations, s.compact_box_mult);
-	const Rasterizer::ImageSettings image{W, H, s.background.data_ptr<float>()};
+	if (s.t_center.defined() && s.t_center.numel() > 0)
+	{
+		scene.t_center = s.t_center.data_ptr<STORAGE::Parameter>();
+		scene.t_scale = s.t_scale.data_ptr<STORAGE::Parameter>();
+		scene.motions = s.motions.data_ptr<STORAGE::Parameter>();
+	}
+	SpatialBg spatial_bg{};
+	for (int v = 0; v < B && v < (int)d.bg_images.size(); ++v)
+		if (d.bg_images[v].defined() && d.bg_images[v].numel() > 0)
+			spatial_bg.ptr[v] = d.bg_images[v].data_ptr<uint8_t>();
+	const Rasterizer::ImageSettings image{W, H, s.background.data_ptr<float>(), spatial_bg};
 	const auto result = Rasterizer::forward(
 		buffers, cams, scene, image, reinterpret_cast<__half*>(out_color.data_ptr()),
 		d.freq_statistics ? cov2D_depth.data_ptr<float>() : nullptr, order, call.sequence,
@@ -365,7 +378,10 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 
 	const CudaRasterizer::Rasterizer::Cameras cams = {
 		B, d.viewmatrix.data_ptr<float>(), d.campos.data_ptr<float>(), d.tan_fovx.data(), d.tan_fovy.data(),
-			image_indices};
+			image_indices, 0.0f,
+			d.cx.empty() ? nullptr : d.cx.data(),
+			d.cy.empty() ? nullptr : d.cy.data(),
+			d.timestamps.empty() ? nullptr : d.timestamps.data()};
 	using CudaRasterizer::Rasterizer;
 	Rasterizer::GaussianInputs scene{};
 	scene.P = P;
@@ -374,7 +390,39 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 	scene.sh_rest = shRestPtr(s.sh_rest);
 	scene.scales = s.scales.data_ptr<STORAGE::Parameter>();
 	scene.rotations = s.rotations.data_ptr<STORAGE::Parameter>();
-	const Rasterizer::ImageSettings image{W, H, nullptr};
+	SpatialBg spatial_bg{};
+	for (int v = 0; v < B && v < (int)d.bg_images.size(); ++v)
+		if (d.bg_images[v].defined() && d.bg_images[v].numel() > 0)
+			spatial_bg.ptr[v] = d.bg_images[v].data_ptr<uint8_t>();
+	const Rasterizer::ImageSettings image{W, H, nullptr, spatial_bg};
+	Temporal4DArgs temporal{};
+	if (s.t_center.defined() && s.t_center.numel() > 0)
+	{
+		temporal.t_center = s.t_center.data_ptr<float>();
+		temporal.t_scale = s.t_scale.data_ptr<float>();
+		temporal.motions = s.motions.data_ptr<float>();
+		temporal.t_center_m1 = s.t_center_m1.data_ptr<float>();
+		temporal.t_center_v2 = s.t_center_v2.data_ptr<float>();
+		temporal.t_scale_m1 = s.t_scale_m1.data_ptr<float>();
+		temporal.t_scale_v2 = s.t_scale_v2.data_ptr<float>();
+		temporal.motions_m1 = s.motions_m1.data_ptr<float>();
+		temporal.motions_v2 = s.motions_v2.data_ptr<float>();
+		for (int v = 0; v < B && v < (int)d.timestamps.size(); ++v)
+			temporal.timestamps[v] = d.timestamps[v];
+		const double step_idx = static_cast<double>(std::max<unsigned int>(optimizer.step.adam_step, 1u));
+		temporal.beta1 = s.beta1;
+		temporal.beta2 = s.beta2;
+		temporal.eps = s.eps;
+		temporal.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(s.beta1), step_idx)));
+		temporal.inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(s.beta2), step_idx)));
+		temporal.t_center_lr = s.t_center_lr;
+		temporal.t_scale_lr = s.t_scale_lr;
+		temporal.motion_lr = s.motion_lr;
+		temporal.t_scale_min = s.t_scale_min;
+		temporal.t_scale_weight = s.t_scale_weight;
+		temporal.reg_opacity_weight = s.reg_opacity_weight;
+		temporal.sparse = optimizer.step.sparse;
+	}
 	const Rasterizer::StateBuffers<char*> buffers{
 		reinterpret_cast<char*>(s.geomBuffer.data_ptr()), reinterpret_cast<char*>(s.binningBuffer.data_ptr()),
 		reinterpret_cast<char*>(s.imgBuffer.data_ptr()), reinterpret_cast<char*>(s.sampleBuffer.data_ptr())};
@@ -384,7 +432,7 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 		reinterpret_cast<const __half2*>(d.color_buffer.data_ptr()), dL_dout_color, projected_grads, dL_dmeans2D_abs,
 		dL_dopacity,
 		c.cov2D_depth.defined() ? c.cov2D_depth.data_ptr<float>() : nullptr, c.pair_slot,
-		optimizer.sh, optimizer.step, execution.freq_transmittance_gate, s.means3D.get_device(), stream,
+		optimizer.sh, optimizer.step, temporal, execution.freq_transmittance_gate, s.means3D.get_device(), stream,
 		graph ? &chain : nullptr);
 	if (graph)
 	{
@@ -401,7 +449,12 @@ at::Tensor renderForward(const at::Tensor& background, const GaussianParameters&
 	ForwardScratch& scratch, const at::Tensor& color_buffer, const float depth_scale)
 {
 	const int image_height = camera.image_height, image_width = camera.image_width;
-	const auto& [means3D, opacity, scales, rotations, dc, sh_rest] = parameters;
+	const auto& means3D = parameters.xyz;
+	const auto& opacity = parameters.opacity;
+	const auto& scales = parameters.scaling;
+	const auto& rotations = parameters.rotation;
+	const auto& dc = parameters.dc;
+	const auto& sh_rest = parameters.sh_rest;
 	const c10::cuda::CUDAGuard device(means3D.device());
 	auto* output = color_buffer.data_ptr();
 	const auto color = background.contiguous();
@@ -420,9 +473,23 @@ at::Tensor renderForward(const at::Tensor& background, const GaussianParameters&
 	const auto buffers = forwardBuffers(geom, binning, image, sample);
 	const CudaRasterizer::Rasterizer::Cameras cams = {
 		1, camera.world_view_transform.data_ptr<float>(), camera.camera_center.data_ptr<float>(),
-		&camera.tanfovx, &camera.tanfovy, CameraImageIndices{}, depth_scale};
-	const auto scene = gaussianInputs(P, degree, xyz, dc, sh_rest, opacities, scaling, rotation, compact_box_mult);
-	const CudaRasterizer::Rasterizer::ImageSettings image_settings{image_width, image_height, color.data_ptr<float>()};
+		&camera.tanfovx, &camera.tanfovy, CameraImageIndices{}, depth_scale,
+		&camera.cx, &camera.cy, &camera.timestamp};
+	auto scene = gaussianInputs(P, degree, xyz, dc, sh_rest, opacities, scaling, rotation, compact_box_mult);
+	at::Tensor tc_c, ts_c, mot_c;
+	if (parameters.t_center.defined() && parameters.t_center.numel() > 0)
+	{
+		tc_c = parameters.t_center.contiguous();
+		ts_c = parameters.t_scale.contiguous();
+		mot_c = parameters.motions.contiguous();
+		scene.t_center = tc_c.data_ptr<STORAGE::Parameter>();
+		scene.t_scale = ts_c.data_ptr<STORAGE::Parameter>();
+		scene.motions = mot_c.data_ptr<STORAGE::Parameter>();
+	}
+	SpatialBg spatial_bg{};
+	if (camera.bg_image.defined() && camera.bg_image.numel() > 0)
+		spatial_bg.ptr[0] = camera.bg_image.data_ptr<uint8_t>();
+	const CudaRasterizer::Rasterizer::ImageSettings image_settings{image_width, image_height, color.data_ptr<float>(), spatial_bg};
 	CudaRasterizer::Rasterizer::forwardRender<VARIANT>(buffers, cams, scene, image_settings, output, xyz.get_device(),
 		c10::cuda::getCurrentCUDAStream());
 	return color_buffer;

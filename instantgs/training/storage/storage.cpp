@@ -40,6 +40,9 @@ constexpr struct MomentTensor {
 };
 
 constexpr StorageTensor kStatisticTensors[] = {kDensity, kFreqStats, kProbeCount, kProbeLossgrad, kProbeSlot};
+constexpr StorageTensor kTemporalParamTensors[] = {kTCenter, kTScale, kMotions};
+constexpr StorageTensor kTemporalMomentTensors[] = {
+    kTCenterM1, kTCenterV2, kTScaleM1, kTScaleV2, kMotionsM1, kMotionsV2};
 
 int64_t storageCapacity(int64_t gaussian_count)
 {
@@ -93,6 +96,12 @@ std::vector<StorageCopy> planStorageGrowth(const StorageTensors& tensors, int64_
     add(moments, whole_blocks);
     add(exponents, whole_blocks);
   }
+  for (const auto slot : kTemporalParamTensors)
+    if (tensors[slot].defined())
+      add(slot, gaussian_count);
+  for (const auto slot : kTemporalMomentTensors)
+    if (tensors[slot].defined())
+      add(slot, gaussian_count, true);
   std::stable_sort(plan.begin(), plan.end(),
       [](const StorageCopy& a, const StorageCopy& b) { return a.bytes > b.bytes; });
   return plan;
@@ -104,7 +113,7 @@ struct TrainingStorageLayout {
   std::array<Allocation, kStorageTensorCount> tensors;
   std::vector<std::pair<ScratchKey, StorageTensor>> scratches;
 
-  TrainingStorageLayout(int64_t capacity, bool probes, RetainedStatistics statistics)
+  TrainingStorageLayout(int64_t capacity, bool probes, RetainedStatistics statistics, bool is_4d)
   {
     tensors[kXyz] = {{capacity, 3}, kParamDtype};
     tensors[kDc] = {{capacity, 1, 3}, kParamDtype};
@@ -112,6 +121,17 @@ struct TrainingStorageLayout {
     tensors[kOpacity] = {{capacity, 1}, kParamDtype};
     tensors[kScale] = {{capacity, 3}, kParamDtype};
     tensors[kRotation] = {{capacity, 4}, kParamDtype};
+    if (is_4d) {
+      tensors[kTCenter] = {{capacity, 1}, kParamDtype};
+      tensors[kTScale] = {{capacity, 1}, kParamDtype};
+      tensors[kMotions] = {{capacity, 3}, kParamDtype};
+      tensors[kTCenterM1] = {{capacity, 1}, kParamDtype};
+      tensors[kTCenterV2] = {{capacity, 1}, kParamDtype};
+      tensors[kTScaleM1] = {{capacity, 1}, kParamDtype};
+      tensors[kTScaleV2] = {{capacity, 1}, kParamDtype};
+      tensors[kMotionsM1] = {{capacity, 3}, kParamDtype};
+      tensors[kMotionsV2] = {{capacity, 3}, kParamDtype};
+    }
     if (statistics.densification)
       tensors[kDensity] = {{capacity, kDensificationStatsWords}, at::kInt};
     if (statistics.structure)
@@ -145,6 +165,12 @@ struct TrainingStorageLayout {
     for (const auto& [moments, exponents, group] : kMomentTensors) {
       scratch(moments, moments);
       scratch(exponents, exponents);
+    }
+    if (is_4d) {
+      for (const auto slot : kTemporalParamTensors)
+        scratch(slot);
+      for (const auto slot : kTemporalMomentTensors)
+        scratch(slot);
     }
   }
 };
@@ -180,6 +206,14 @@ const GatherGroups& TrainingStorage::gather(RetainedStatistics retain)
   for (const auto& [moments, exponents, group] : kMomentTensors) {
     add(moments, GatherAdamField{group, true}, moments);
     add(exponents, GatherAdamField{group, false}, exponents);
+  }
+  if (is_4d) {
+    for (const auto slot : kTemporalParamTensors)
+      if (tensors[slot].defined())
+        add(slot, GatherMode::Copy);
+    for (const auto slot : kTemporalMomentTensors)
+      if (tensors[slot].defined())
+        add(slot, GatherMode::ZeroResetGaussians);
   }
   return cached->second;
 }
@@ -228,6 +262,9 @@ std::vector<at::Tensor> momentTensors(const StorageTensors& tensors, int64_t gau
   std::vector<at::Tensor> views;
   for (const auto& [moments, exponents, group] : kMomentTensors)
     views.push_back(tensors[moments].slice(0, 0, wholeExponentBlocks(gaussian_count)));
+  for (const auto slot : kTemporalMomentTensors)
+    if (tensors[slot].defined())
+      views.push_back(tensors[slot].slice(0, 0, gaussian_count));
   return views;
 }
 
@@ -338,10 +375,11 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
 {
   const auto gaussian_count = model.xyz.size(0);
   const bool probes = statistics.structure && settings.probe_split_ratio_threshold > 0.0;
+  const bool is_4d = model.t_center.defined() && model.t_center.numel() > 0;
   constexpr double kCapacityGrowth = 1.5;
   const auto capacity =
       storageCapacity(std::max(initial_capacity, static_cast<int64_t>(std::ceil(kCapacityGrowth * gaussian_count))));
-  TrainingStorageLayout layout(capacity, probes, statistics);
+  TrainingStorageLayout layout(capacity, probes, statistics, is_4d);
   at::NoGradGuard no_grad;
   const auto& xyz = model.xyz;
   // Adam registration refers to the bindings inside this owner.
@@ -352,6 +390,13 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
   storage.capacity = capacity;
   storage.probe_slots_used = gaussian_count;
   storage.probes = probes;
+  storage.is_4d = is_4d;
+  storage.t_center_lr = settings.t_center_lr;
+  storage.t_scale_lr = settings.t_scale_lr;
+  storage.motion_lr = settings.motion_lr;
+  storage.t_scale_min = settings.t_scale_min;
+  storage.t_scale_weight = settings.t_scale_weight;
+  storage.reg_opacity_weight = settings.reg_opacity_weight;
   auto& tensors = storage.tensors;
   auto& raster = storage.raster_bindings;
   raster.parameters = model;
@@ -429,6 +474,34 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
     main.exponents[group] = exponents;
   }
   storage.bindings.insert(storage.bindings.end(), statistics_bindings.begin(), statistics_bindings.end());
+  if (is_4d) {
+    auto bind_temporal_param = [&](StorageTensor slot, const at::Tensor& src, at::Tensor& dst_ref) {
+      const auto& tensor = tensors[slot] = allocate(slot, true);
+      auto view = tensor.slice(0, 0, gaussian_count);
+      view.copy_(src.reshape_as(view));
+      const_cast<at::Tensor&>(src).set_(view);
+      dst_ref = src;
+      storage.bindings.push_back({src, slot});
+    };
+    bind_temporal_param(kTCenter, model.t_center, raster.temporal.t_center);
+    bind_temporal_param(kTScale, model.t_scale, raster.temporal.t_scale);
+    bind_temporal_param(kMotions, model.motions, raster.temporal.motions);
+    raster.parameters.t_center = model.t_center;
+    raster.parameters.t_scale = model.t_scale;
+    raster.parameters.motions = model.motions;
+    auto bind_temporal_moment = [&](StorageTensor slot, at::Tensor& dst_ref) {
+      const auto& tensor = tensors[slot] = allocate(slot, true);
+      auto view = tensor.slice(0, 0, gaussian_count).detach();
+      dst_ref = view;
+      storage.bindings.push_back({view, slot});
+    };
+    bind_temporal_moment(kTCenterM1, raster.temporal.t_center_m1);
+    bind_temporal_moment(kTCenterV2, raster.temporal.t_center_v2);
+    bind_temporal_moment(kTScaleM1, raster.temporal.t_scale_m1);
+    bind_temporal_moment(kTScaleV2, raster.temporal.t_scale_v2);
+    bind_temporal_moment(kMotionsM1, raster.temporal.motions_m1);
+    bind_temporal_moment(kMotionsV2, raster.temporal.motions_v2);
+  }
   return owner;
 }
 

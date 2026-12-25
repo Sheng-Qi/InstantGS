@@ -15,6 +15,7 @@ FreqSeedHash freqSeedHash(uint64_t seed)
 
 void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& cameras,
 	const std::vector<float>& tanfovx, const std::vector<float>& tanfovy,
+	const std::vector<float>& cx, const std::vector<float>& cy,
 	const instantgs::FreqSettings& settings, const TrainingForwardStatistics& forward,
 	const instantgs::GaussianParameters& parameters, const at::Tensor& projected_grads,
 	const at::Tensor& pixel_gradient, const instantgs::TrainingStatistics& statistics, const bool probes)
@@ -24,7 +25,11 @@ void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& camer
 	const auto& [maps, view_rotations, seed_hashes] = cameras;
 	const auto& [freq_opacity_threshold, freq_grad_threshold, eta_high_threshold, eta_low_threshold,
 		probe_radius] = settings;
-	const auto& [xyz, opacity_raw, scaling_raw, rotation_raw, dc, sh_rest] = parameters;
+	const auto& xyz = parameters.xyz;
+	const auto& opacity_raw = parameters.opacity;
+	const auto& scaling_raw = parameters.scaling;
+	const auto& rotation_raw = parameters.rotation;
+	(void)xyz;
 	const auto& [densification_stats, freq_stats, probe_count, probe_lossgrad_sum, probe_slot] = statistics;
 	const int64_t B = visibility_filter_bits.size(0);
 	launch_graph::List stats;
@@ -52,6 +57,8 @@ void UpdateFreqStatsCUDA(TrainingCall& call, const instantgs::FreqCameras& camer
 		chunk.st_W[k] = (int)st_map.size(-1);
 		chunk.tan_fovx[k] = tanfovx[b];
 		chunk.tan_fovy[k] = tanfovy[b];
+		chunk.cx[k] = b < (int64_t)cx.size() ? cx[b] : -1.0f;
+		chunk.cy[k] = b < (int64_t)cy.size() ? cy[b] : -1.0f;
 	}
 	const float* const scaling = scaling_raw.data_ptr<float>();
 	const float* const rotation = rotation_raw.data_ptr<float>();
