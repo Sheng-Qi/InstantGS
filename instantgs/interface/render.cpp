@@ -65,6 +65,15 @@ struct RenderState {
                                   settings.compact_box_mult, scratch, color_out, depth_out, depth_scale);
   }
 
+  std::pair<at::Tensor, at::Tensor> render_with_flow(const Camera& viewpoint_camera)
+  {
+    const int h = viewpoint_camera.image_height, w = viewpoint_camera.image_width;
+    auto color_out = at::empty({NUM_CHANNELS, h, w}, settings.background.options().dtype(at::kHalf));
+    auto flow_out = at::empty({2, h, w}, settings.background.options().dtype(at::kFloat));
+    return renderForwardWithFlow(settings.background, parameters, viewpoint_camera, sh_degree,
+                                 settings.compact_box_mult, scratch, color_out, flow_out, depth_scale);
+  }
+
   py::list render_byte_images(const py::sequence& views)
   {
     py::list images(views.size());
@@ -90,6 +99,7 @@ void bindRenderState(py::module_& raster)
     }, py::arg("gaussians"))
     .def("render", &RenderState::render, py::arg("camera"), py::kw_only(), py::arg("out") = std::nullopt)
     .def("render_with_depth", &RenderState::render_with_depth, py::arg("camera"))
+    .def("render_with_flow", &RenderState::render_with_flow, py::arg("camera"))
     .def("render_byte_images", &RenderState::render_byte_images);
 }
 

@@ -35,7 +35,7 @@ struct TrainingSceneArgs
 	at::Tensor means3D, opacity, scales, rotations, dc, sh_rest;
 	at::Tensor background;
 	float compact_box_mult = 0.0f;
-	at::Tensor geomBuffer, binningBuffer, imgBuffer, sampleBuffer, projectedGradBuffer, cov2D_depth_buffer;
+	at::Tensor geomBuffer, binningBuffer, imgBuffer, sampleBuffer, projectedGradBuffer, cov2D_depth_buffer, flow2d_buffer;
 	// Optional 4D dynamic Gaussian bindings (aliases into TrainingStorage).
 	at::Tensor t_center, t_scale, motions;
 	at::Tensor t_center_m1, t_center_v2;
@@ -55,9 +55,10 @@ struct TrainingDrawArgs
 	std::vector<float> tan_fovx, tan_fovy;
 	std::vector<float> cx, cy, timestamps;
 	std::vector<int> valid_heights, valid_widths, time_camera_ids;
-	std::vector<at::Tensor> bg_images, fg_masks, depth_images;
+	std::vector<at::Tensor> bg_images, fg_masks, depth_images, flow_images;
 	uint32_t mask_composite_bits = 0u;
 	float depth_weight = 0.0f;
+	float flow_weight = 0.0f;
 	std::vector<int64_t> image_indices;
 	int image_height = 0;
 	int image_width = 0;
@@ -74,6 +75,7 @@ struct ForwardContext
 	const TrainingDrawArgs& draw;
 	CameraImageIndices image_indices{};
 	at::Tensor cov2D_depth;
+	at::Tensor flows2d;
 	int sort_capacity = 0;
 	int bucket_word = 0;
 	int pair_slot = -1;  // Pair readback sequence; -1 means no readback.

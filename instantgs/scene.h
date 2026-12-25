@@ -26,6 +26,7 @@ struct Camera {
   at::Tensor fg_mask;
   bool use_mask_composite = false;
   at::Tensor depth_image;
+  at::Tensor flow_image;
   int time_camera_id = -1;
 };
 
@@ -62,6 +63,7 @@ struct IterationSettings {
   int sh_degree;
   float scale_reg;
   float depth_weight = 0.0f;
+  float flow_weight = 0.0f;
 };
 
 struct IterationSettingsTable {

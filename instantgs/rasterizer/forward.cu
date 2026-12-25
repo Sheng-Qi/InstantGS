@@ -174,6 +174,7 @@ struct PreprocessArgs
 	dim3 grid;
 	uint32_t* tiles_touched;
 	float* cov2D_depth;
+	float2* flows2d;
 	uint32_t* visibility_filter_bits;
 	uint64_t* point_list_keys_ids_unsorted;
 	unsigned int* emit_counter;
@@ -347,6 +348,22 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 
 	if (a.cov2D_depth != nullptr)
 		storeCov2D(a.cov2D_depth, splat, cov, p_view.z);
+	if (a.flows2d != nullptr)
+	{
+		if (a.motions != nullptr)
+		{
+			const float* const vel = a.motions + 3 * idx;
+			const float mcx = view[0] * vel[0] + view[4] * vel[1] + view[8] * vel[2];
+			const float mcy = view[1] * vel[0] + view[5] * vel[1] + view[9] * vel[2];
+			const float mcz = view[2] * vel[0] + view[6] * vel[1] + view[10] * vel[2];
+			const float iz2 = inv_z * inv_z;
+			a.flows2d[splat] = make_float2(
+				intrinsics.focal_x * (inv_z * mcx - p_view.x * iz2 * mcz),
+				intrinsics.focal_y * (inv_z * mcy - p_view.y * iz2 * mcz));
+		}
+		else
+			a.flows2d[splat] = make_float2(0.0f, 0.0f);
+	}
 	if constexpr (!EMIT)
 		a.tiles_touched[splat] = tiles_count;
 	if (tiles_count == 0u && !uncounted)
@@ -577,7 +594,7 @@ void FORWARD::preprocess(
 		lastPixelCentre(W, H), offGridBounds(out.grid, scene.compact_box_mult), {}, cams.image_indices,
 		scene.t_center, scene.t_scale, scene.motions, {}, cams.delta_time, {-1, -1, -1, -1, -1, -1, -1, -1},
 		out.means2D_conic_opacity, out.rgb_opacity,
-		out.grid, out.tiles_touched, out.cov2D_depth, out.visibility_filter_bits,
+		out.grid, out.tiles_touched, out.cov2D_depth, out.flows2d, out.visibility_filter_bits,
 		out.point_list_keys_ids_unsorted, out.emit_counter, out.emit_cap, out.depth_scale, out.packed_begin_bit,
 		out.large_splat_list, out.counted_large_cap, divisor(B)};
 	for (int v = 0; v < B; ++v)
@@ -1621,6 +1638,90 @@ void FORWARD::renderDepth(int W, int H, const uint2* ranges, const uint32_t* poi
 	const dim3 grid(horizontalTiles(W), verticalTiles(H), 1);
 	launch_graph::launchKernel(stream, renderDepthCUDA, grid, dim3(BLOCK_SIZE), 0u,
 		W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, out_depth);
+}
+
+__global__ void __launch_bounds__(BLOCK_SIZE) renderFlowCUDA(
+	const int W, const int H, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
+	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const float2* __restrict__ flows2d,
+	float* __restrict__ out_flow)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t tid = block.thread_rank();
+	const uint32_t tile_x = blockIdx.x;
+	const uint32_t tile_y = blockIdx.y;
+	const uint32_t tile_id = tile_y * gridDim.x + tile_x;
+	const int x = (int)(tile_x * BLOCK_X + (tid % BLOCK_X));
+	const int y = (int)(tile_y * BLOCK_Y + (tid / BLOCK_X));
+	const bool inside = (x < W && y < H);
+	const uint2 range = ranges[tile_id];
+	const int count = (int)(range.y - range.x);
+
+	__shared__ float2 s_xy[BLOCK_SIZE];
+	__shared__ float4 s_con_o[BLOCK_SIZE];
+	__shared__ float2 s_flow[BLOCK_SIZE];
+
+	constexpr float kInvConicScale = -2.0f / kLog2e;
+	float T = 1.0f;
+	float Fx = 0.0f, Fy = 0.0f;
+	bool done = !inside;
+	const float px = (float)x, py = (float)y;
+
+	for (int base = 0; base < count; base += BLOCK_SIZE)
+	{
+		if (__syncthreads_and(done))
+			break;
+		const int idx = base + (int)tid;
+		if (idx < count)
+		{
+			const uint32_t gid = point_list[range.x + idx];
+			const Mean2DConicOpacity m = means2D_conic_opacity[gid];
+			const float4 c = unpackConicOpacity(m);
+			s_xy[tid] = m.xy;
+			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
+			s_flow[tid] = flows2d[gid];
+		}
+		block.sync();
+		const int chunk = min(BLOCK_SIZE, count - base);
+		for (int j = 0; !done && j < chunk; ++j)
+		{
+			const float dx = s_xy[j].x - px;
+			const float dy = s_xy[j].y - py;
+			const float4 co = s_con_o[j];
+			const float power = -0.5f * (co.x * dx * dx + co.z * dy * dy) - co.y * dx * dy;
+			if (power > 0.0f)
+				continue;
+			const float alpha = fminf(kMaxAlpha, co.w * expf(power));
+			if (alpha < (1.0f / 256.0f))
+				continue;
+			const float next_T = T * (1.0f - alpha);
+			if (next_T < (1.0f / 8192.0f))
+			{
+				done = true;
+				break;
+			}
+			const float w = alpha * T;
+			Fx = fmaf(w, s_flow[j].x, Fx);
+			Fy = fmaf(w, s_flow[j].y, Fy);
+			T = next_T;
+		}
+		block.sync();
+	}
+	if (inside)
+	{
+		const size_t plane = (size_t)H * (size_t)W;
+		const size_t off = (size_t)y * W + x;
+		out_flow[off] = Fx;
+		out_flow[plane + off] = Fy;
+	}
+}
+
+void FORWARD::renderFlow(int W, int H, const uint2* ranges, const uint32_t* point_list,
+	const Mean2DConicOpacity* means2D_conic_opacity, const float2* flows2d, float* out_flow,
+	cudaStream_t stream)
+{
+	const dim3 grid(horizontalTiles(W), verticalTiles(H), 1);
+	launch_graph::launchKernel(stream, renderFlowCUDA, grid, dim3(BLOCK_SIZE), 0u,
+		W, H, ranges, point_list, means2D_conic_opacity, flows2d, out_flow);
 }
 
 

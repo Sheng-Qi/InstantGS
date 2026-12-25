@@ -145,7 +145,8 @@ void TrainingState::release_buffers()
   camera_batches.clear();
   buffers.views.clear();
   for (auto* buffer : {&buffers.geom, &buffers.binning, &buffers.img, &buffers.sample,
-                       &buffers.projected_grads, &buffers.cov_buffer, &buffers.color, &buffers.gradient})
+                       &buffers.projected_grads, &buffers.cov_buffer, &buffers.flow_buffer,
+                       &buffers.color, &buffers.gradient})
     buffer->set_(buffer->new_empty({0}));
 }
 

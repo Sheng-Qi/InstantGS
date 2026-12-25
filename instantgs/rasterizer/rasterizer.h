@@ -52,9 +52,14 @@ __host__ __device__ __forceinline__ size_t depthOffset(const int B, const int P)
 {
 	return opacityOffset(B, P) + (size_t)B * (size_t)P;
 }
-__host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P, const bool with_depth = false)
+__host__ __device__ __forceinline__ size_t flowOffset(const int B, const int P, const bool with_depth = false)
 {
 	return opacityOffset(B, P) + (size_t)B * (size_t)P * (with_depth ? 2u : 1u);
+}
+__host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P, const bool with_depth = false,
+	const bool with_flow = false)
+{
+	return flowOffset(B, P, with_depth) + (with_flow ? (size_t)B * (size_t)P * 2u : 0u);
 }
 }
 
@@ -75,6 +80,23 @@ struct DepthSupervision
 			return false;
 		for (int v = 0; v < kMaxBatchViews; ++v)
 			if (gt_depth[v] != nullptr)
+				return true;
+		return false;
+	}
+};
+
+struct FlowSupervision
+{
+	const float* gt_flow[kMaxBatchViews] = {};
+	int valid_h[kMaxBatchViews] = {};
+	int valid_w[kMaxBatchViews] = {};
+	float weight = 0.0f;
+	bool enabled() const
+	{
+		if (!(weight > 0.0f))
+			return false;
+		for (int v = 0; v < kMaxBatchViews; ++v)
+			if (gt_flow[v] != nullptr)
 				return true;
 		return false;
 	}
@@ -154,8 +176,8 @@ namespace CudaRasterizer
 	void setRenderBackground(int device, float red, float green, float blue, bool force_background = false);
 
 	void clearProjectedGrads(int B, int P, const unsigned int* visibility_filter_bits, float* projected_grads,
-		float2* dL_dmean2D_abs, bool clear_depth, int* entropy_counts, int* entropy_reset, float* entropy_reciprocals,
-		cudaStream_t stream, launch_graph::List* record);
+		float2* dL_dmean2D_abs, bool clear_depth, bool clear_flow, int* entropy_counts, int* entropy_reset,
+		float* entropy_reciprocals, cudaStream_t stream, launch_graph::List* record);
 
 	class Rasterizer
 	{
@@ -224,14 +246,15 @@ namespace CudaRasterizer
 
 		static ForwardResult forward(const ResizeBuffers& buffers, const Cameras& cams,
 			const GaussianInputs& scene, const ImageSettings& image, __half* out_color, float* cov2D_depth,
-			const TileOrder& order, int64_t training_sequence, int device,
+			float2* flows2d, const TileOrder& order, int64_t training_sequence, int device,
 			cudaStream_t stream, launch_graph::List& pending);
 
 		static void backward(const Cameras& cams, const GaussianInputs& scene, const ImageSettings& image,
 			int sort_capacity, int bucket_word, const unsigned int* visibility_filter_bits, StateBuffers<char*> buffers,
 			const __half2* out_color, const uint32_t* dL_dpixels_px2, float* dL_dmean2D_conic_color,
-			float* dL_dmean2D_abs, float* dL_dopacity, float* dL_ddepth, float* freq_cov2D_depth,
-			const float* depth_cov2D_depth, const DepthSupervision& depth_sup, int pair_slot,
+			float* dL_dmean2D_abs, float* dL_dopacity, float* dL_ddepth, float2* dL_dflows2d,
+			float* freq_cov2D_depth, const float* depth_cov2D_depth, const float2* flows2d,
+			const DepthSupervision& depth_sup, const FlowSupervision& flow_sup, int pair_slot,
 			const ShAdamState& sh, const AdamStep& step, const Temporal4DArgs& temporal,
 			uint32_t freq_transmittance_gate, int device, cudaStream_t stream, launch_graph::List* record);
 
@@ -246,6 +269,10 @@ namespace CudaRasterizer
 		static void forwardRenderDepth(const ResizeBuffers& buffers, const Cameras& cams,
 			const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_depth,
 			float* cov2D_depth, int device, cudaStream_t stream);
+
+		static void forwardRenderFlow(const ResizeBuffers& buffers, const Cameras& cams,
+			const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_flow,
+			float2* flows2d, int device, cudaStream_t stream);
 
 		// Draws once and returns its pair slot (-1: none); a slot that renderOverflowed reports needs forwardRender.
 		static int forwardRenderDeferred(const ResizeBuffers& buffers, const Cameras& cams, const GaussianInputs& scene,

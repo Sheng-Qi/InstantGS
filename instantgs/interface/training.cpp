@@ -46,8 +46,10 @@ CompiledSchedule readSchedule(const py::object& schedule)
   for (auto item : settings) {
     const auto tup = item.cast<py::tuple>();
     const float depth_weight = tup.size() > 7 ? tup[7].cast<float>() : 0.0f;
+    const float flow_weight = tup.size() > 8 ? tup[8].cast<float>() : 0.0f;
     result.settings.steps.push_back({tup[0].cast<int>(), tup[1].cast<bool>(), tup[2].cast<bool>(),
-        tup[3].cast<double>(), tup[4].cast<bool>(), tup[5].cast<int>(), tup[6].cast<float>(), depth_weight});
+        tup[3].cast<double>(), tup[4].cast<bool>(), tup[5].cast<int>(), tup[6].cast<float>(), depth_weight,
+        flow_weight});
   }
   return result;
 }

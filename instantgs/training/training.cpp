@@ -43,11 +43,12 @@ RasterBuffers::RasterBuffers(const at::TensorOptions& options)
     : ForwardScratch(options),
       projected_grads(at::empty({0}, options.dtype(at::kFloat))),
       cov_buffer(at::empty({0}, options.dtype(at::kFloat))),
+      flow_buffer(at::empty({0}, options.dtype(at::kFloat))),
       color(at::empty({0}, options.dtype(at::kHalf))),
       gradient(at::empty({0}, options.dtype(at::kHalf))) {}
 
 void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics,
-    bool depth_supervision)
+    bool depth_supervision, bool flow_supervision)
 {
   std::set<DrawShape> shapes;
   for (const auto& draw : draws) {
@@ -66,12 +67,14 @@ void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussi
   const auto max_splats = max_batch * gaussian_count;
   const auto geometry_bytes = CudaRasterizer::requiredGeometryStateBytes(static_cast<size_t>(max_splats));
   const auto projected_grads_size = projected_grads::atomicFloats(max_batch, static_cast<int>(gaussian_count),
-      depth_supervision);
+      depth_supervision, flow_supervision);
   ReserveStateBufferCUDA(geom, static_cast<int64_t>(geometry_bytes), "geometry");
   ReserveStateBufferCUDA(projected_grads, static_cast<int64_t>(projected_grads_size), "projected gradients");
   ReserveStateBufferCUDA(img, image_state_bytes, "image");
   if (freq_statistics || depth_supervision)
     ReserveStateBufferCUDA(cov_buffer, kCov2DDepthFloats * max_splats, "covariance and depth");
+  if (flow_supervision)
+    ReserveStateBufferCUDA(flow_buffer, 2 * max_splats, "projected flows");
   for (auto* pixels : {&color, &gradient})
     if (pixels->numel() < pixel_elements)
       *pixels = pixels->new_empty({pixel_elements});
@@ -187,6 +190,7 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
       scene_args{parameters.xyz, parameters.opacity, parameters.scaling, parameters.rotation, parameters.dc,
                  parameters.sh_rest, inputs.background, inputs.compact_box_mult, buffers.geom,
                  buffers.binning, buffers.img, buffers.sample, buffers.projected_grads, buffers.cov_buffer,
+                 buffers.flow_buffer,
                  gaussians.model.temporal.t_center, gaussians.model.temporal.t_scale, gaussians.model.temporal.motions,
                  gaussians.model.temporal.t_center_m1, gaussians.model.temporal.t_center_v2,
                  gaussians.model.temporal.t_scale_m1, gaussians.model.temporal.t_scale_v2,
@@ -240,6 +244,7 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
   arguments.freq_statistics = settings.collect_frequency_stats;
   arguments.abs_grad = settings.collect_densification_stats;
   arguments.depth_weight = settings.depth_weight;
+  arguments.flow_weight = settings.flow_weight;
   if (view_count > 1)
     std::tie(arguments.viewmatrix, arguments.campos) = draws.stacked_transforms;
   std::vector<at::Tensor> targets;
@@ -266,6 +271,7 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     arguments.bg_images.push_back(viewpoint_cam.bg_image);
     arguments.fg_masks.push_back(viewpoint_cam.fg_mask);
     arguments.depth_images.push_back(viewpoint_cam.depth_image);
+    arguments.flow_images.push_back(viewpoint_cam.flow_image);
     arguments.time_camera_ids.push_back(viewpoint_cam.time_camera_id);
     if (viewpoint_cam.use_mask_composite && viewpoint_cam.fg_mask.defined() && viewpoint_cam.fg_mask.numel() > 0)
       arguments.mask_composite_bits |= (1u << (targets.size()));
@@ -354,11 +360,14 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
   const auto device = c10::cuda::current_device();
   bool has_spatial_bg = false;
   bool has_depth = false;
+  bool has_flow = false;
   for (const auto& cam : draws.selected_cameras) {
     if (cam.bg_image.defined() && cam.bg_image.numel() > 0)
       has_spatial_bg = true;
     if (cam.depth_image.defined() && cam.depth_image.numel() > 0)
       has_depth = true;
+    if (cam.flow_image.defined() && cam.flow_image.numel() > 0)
+      has_flow = true;
   }
   CudaRasterizer::setRenderBackground(device, r, g, b, has_spatial_bg);
   CudaRasterizer::prepareTrainingRoutes(device, draws.variants);
@@ -372,7 +381,7 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
   training_state->tile_orders.assign(layout.tiles.size(), TileOrderState{});
   training_state->optimizer.registerSh(training_state->sh_adam, gaussians.live, training_state->adam);
   releaseParameterScratch(gaussians.storage);
-  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0, has_depth);
+  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0, has_depth, has_flow);
   prewarmTrainingKernels(draws, density_plan, gaussians.probes);
   const auto cache = timedStructureTensors(structure_camera_groups, training_state->structure_tensor_time_sec);
   training_state->prepareCameraBatches(layout, draws, cache, density_plan, inputs.seed);

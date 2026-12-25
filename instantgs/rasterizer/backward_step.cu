@@ -203,8 +203,8 @@ struct CovarianceBackwardResult
 
 template<int B>
 __device__ __forceinline__ bool renderGradientIsZero(
-	const float* __restrict__ projected_grads, const float* __restrict__ dL_ddepth, const int P, const int idx,
-	const unsigned int visible_views)
+	const float* __restrict__ projected_grads, const float* __restrict__ dL_ddepth,
+	const float2* __restrict__ dL_dflows2d, const int P, const int idx, const unsigned int visible_views)
 {
 	#pragma unroll
 	for (int v = 0; v < B; ++v)
@@ -215,6 +215,12 @@ __device__ __forceinline__ bool renderGradientIsZero(
 			return false;
 		if (dL_ddepth != nullptr && dL_ddepth[(size_t)v * (size_t)P + (size_t)idx] != 0.f)
 			return false;
+		if (dL_dflows2d != nullptr)
+		{
+			const float2 vf = dL_dflows2d[(size_t)v * (size_t)P + (size_t)idx];
+			if (vf.x != 0.f || vf.y != 0.f)
+				return false;
+		}
 		const float4* const record = reinterpret_cast<const float4*>(projected_grads)
 			+ projected_grads::kRecordVectors * ((size_t)v * (size_t)P + (size_t)idx);
 		const float4 a = record[0], b = record[1];
@@ -259,7 +265,8 @@ __device__ __forceinline__ CovarianceBackwardResult<B> computeCov2DAndStep(const
 	const unsigned int visible_views, const float3* __restrict__ means, const vec3* __restrict__ scales,
 	const vec4* __restrict__ rotations, const BatchIntrinsics<B>& intrinsics, const float* __restrict__ viewmatrix,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
-	const float* __restrict__ dL_ddepth, const CameraImageIndicesFor<B>& image_indices, const AdamStep& step,
+	const float* __restrict__ dL_ddepth, const float2* __restrict__ dL_dflows2d,
+	const CameraImageIndicesFor<B>& image_indices, const AdamStep& step,
 	const Temporal4DArgs& temporal, float3& mean, float& t_c, float& t_s, float3& vel)
 {
 	__shared__ float scale_gradient_warp[kShBatchThreads / 32][warpScratchFloats(3)];
@@ -287,7 +294,8 @@ __device__ __forceinline__ CovarianceBackwardResult<B> computeCov2DAndStep(const
 		}
 	}
 	const bool skip_main_update = visible_any && step.sparse != 0
-		&& renderGradientIsZero<B>(reinterpret_cast<const float*>(dL_dmean2D_conic_color), dL_ddepth, P, idx, visible_views);
+		&& renderGradientIsZero<B>(reinterpret_cast<const float*>(dL_dmean2D_conic_color), dL_ddepth, dL_dflows2d,
+			P, idx, visible_views);
 	mat3 R;
 	GaussianActivations activations{};
 	if (visible_any && !skip_main_update)
@@ -324,9 +332,40 @@ __device__ __forceinline__ CovarianceBackwardResult<B> computeCov2DAndStep(const
 			? make_float3(fmaf(dt, vel.x, mean.x), fmaf(dt, vel.y, mean.y), fmaf(dt, vel.z, mean.z))
 			: mean;
 		const float dL_dz = dL_ddepth != nullptr ? dL_ddepth[(size_t)P * (size_t)v + (size_t)idx] : 0.0f;
-		const float3 mean_grad_v = computeCov2DBackward(idx, mean_v, activations.scale, R, intrinsics.view[v],
-			viewmatrix + 16u * (unsigned)image_indices.index[v],
-			dL_dmean2D_conic_color + (size_t)P * (size_t)v, grad2d(v), dL_dz, grad_scaled_rotation);
+		const float* const view_v = viewmatrix + 16u * (unsigned)image_indices.index[v];
+		float3 mean_grad_v = computeCov2DBackward(idx, mean_v, activations.scale, R, intrinsics.view[v],
+			view_v, dL_dmean2D_conic_color + (size_t)P * (size_t)v, grad2d(v), dL_dz, grad_scaled_rotation);
+		if (dL_dflows2d != nullptr && is_4d)
+		{
+			const float2 vf = dL_dflows2d[(size_t)P * (size_t)v + (size_t)idx];
+			if (vf.x != 0.0f || vf.y != 0.0f)
+			{
+				const float3 mv = transformPoint4x3(mean_v, view_v);
+				const float mcx = view_v[0] * vel.x + view_v[4] * vel.y + view_v[8] * vel.z;
+				const float mcy = view_v[1] * vel.x + view_v[5] * vel.y + view_v[9] * vel.z;
+				const float mcz = view_v[2] * vel.x + view_v[6] * vel.y + view_v[10] * vel.z;
+				const float iz = rcpApprox(mv.z);
+				const float iz2 = iz * iz;
+				const float iz3 = iz * iz2;
+				const float fx = intrinsics.view[v].focal_x;
+				const float fy = intrinsics.view[v].focal_y;
+				const float v_mcx = vf.x * fx * iz;
+				const float v_mcy = vf.y * fy * iz;
+				const float v_mcz = vf.x * (-fx * mv.x * iz2) + vf.y * (-fy * mv.y * iz2);
+				const float3 v_mot_w = transformVec4x3Transpose({v_mcx, v_mcy, v_mcz}, view_v);
+				motion_grad.x += v_mot_w.x;
+				motion_grad.y += v_mot_w.y;
+				motion_grad.z += v_mot_w.z;
+				const float v_mvx = vf.x * (-fx * iz2 * mcz);
+				const float v_mvy = vf.y * (-fy * iz2 * mcz);
+				const float v_mvz = vf.x * (-fx * mcx * iz2 + 2.0f * fx * mv.x * mcz * iz3)
+					+ vf.y * (-fy * mcy * iz2 + 2.0f * fy * mv.y * mcz * iz3);
+				const float3 v_pos_w = transformVec4x3Transpose({v_mvx, v_mvy, v_mvz}, view_v);
+				mean_grad_v.x += v_pos_w.x;
+				mean_grad_v.y += v_pos_w.y;
+				mean_grad_v.z += v_pos_w.z;
+			}
+		}
 		mean_grad.x += mean_grad_v.x;
 		mean_grad.y += mean_grad_v.y;
 		mean_grad.z += mean_grad_v.z;
@@ -606,7 +645,7 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	const float* __restrict__ viewmatrix, const signed char* __restrict__ sh_rest,
 	const uint32_t* __restrict__ clamped_bits, const vec3* __restrict__ campos,
 	const Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, const float2* __restrict__ dL_dmean2D_abs,
-	const float* __restrict__ dL_dopacity, const float* __restrict__ dL_ddepth,
+	const float* __restrict__ dL_dopacity, const float* __restrict__ dL_ddepth, const float2* __restrict__ dL_dflows2d,
 	const CameraImageIndicesFor<B> image_indices,
 	const __grid_constant__ ShAdamState sh_adam, const __grid_constant__ AdamStep step,
 	const __grid_constant__ Temporal4DArgs temporal)
@@ -628,8 +667,8 @@ __global__ void __launch_bounds__(kShBatchThreads) preprocessAndStepCUDA(const i
 	float t_c = 0.0f, t_s = 0.0f;
 	float3 vel = {0.0f, 0.0f, 0.0f};
 	const auto covariance = computeCov2DAndStep<B>(idx, P, visible_views, means, scales,
-		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, dL_ddepth, image_indices,
-		step, temporal, mean, t_c, t_s, vel);
+		rotations, intrinsics, viewmatrix, dL_dmean2D_conic_color, dL_dmean2D_abs, dL_ddepth, dL_dflows2d,
+		image_indices, step, temporal, mean, t_c, t_s, vel);
 	computeColorFromSHAndStep<B>(idx, P, visible_views, mean, t_c, t_s, vel, covariance, degree, sh_rest, clamped_bits,
 		campos, dL_dmean2D_conic_color, dL_dopacity, image_indices, sh_adam, step, temporal);
 }
@@ -662,8 +701,8 @@ void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 	const float* tan_fovx, const float* tan_fovy, const float* cx, const float* cy, const float* viewmatrix,
 	const signed char* sh_rest, const uint32_t* clamped_bits, const vec3* campos,
 	const Mean2DConicColorGrad* dL_dmean2D_conic_color, const float2* dL_dmean2D_abs, const float* dL_dopacity,
-	const float* dL_ddepth, const CameraImageIndices& image_indices, const ShAdamState& sh, const AdamStep& step,
-	const Temporal4DArgs& temporal, cudaStream_t stream, launch_graph::List* record)
+	const float* dL_ddepth, const float2* dL_dflows2d, const CameraImageIndices& image_indices, const ShAdamState& sh,
+	const AdamStep& step, const Temporal4DArgs& temporal, cudaStream_t stream, launch_graph::List* record)
 {
 	dispatchBatch<1>(B, [&](auto b) {
 		constexpr int batch = decltype(b)::value;
@@ -675,7 +714,7 @@ void BACKWARD::preprocessAndStep(int B, int P, int degree, const float3* means,
 			dim3(kShBatchThreads), shBatchStageBytes(batch),
 			P, degree, means, visibility_filter_bits, scales, rotations,
 			intrinsics, viewmatrix, sh_rest, clamped_bits, campos, dL_dmean2D_conic_color, dL_dmean2D_abs,
-			dL_dopacity, dL_ddepth, CameraImageIndicesFor<batch>(image_indices), sh, step, temporal);
+			dL_dopacity, dL_ddepth, dL_dflows2d, CameraImageIndicesFor<batch>(image_indices), sh, step, temporal);
 	});
 }
 

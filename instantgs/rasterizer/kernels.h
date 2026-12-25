@@ -36,6 +36,7 @@ namespace FORWARD
 		dim3 grid;
 		uint32_t* tiles_touched;
 		float* cov2D_depth;
+		float2* flows2d;
 		RGBOpacity* rgb_opacity;
 		uint32_t* visibility_filter_bits;
 		uint64_t* point_list_keys_ids_unsorted;
@@ -133,6 +134,10 @@ namespace FORWARD
 		const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, float* out_depth,
 		cudaStream_t stream);
 
+	void renderFlow(int W, int H, const uint2* ranges, const uint32_t* point_list,
+		const Mean2DConicOpacity* means2D_conic_opacity, const float2* flows2d, float* out_flow,
+		cudaStream_t stream);
+
 	template <Variant VARIANT>
 	void fillBackground(int W, int H, const float* bg_color, void* out, cudaStream_t stream);
 	int trainingResidentBlocks(int B);
@@ -183,16 +188,17 @@ namespace BACKWARD
 		SpatialBg spatial_bg, RenderVariant variant, int resident_blocks, uint32_t freq_transmittance_gate,
 		cudaStream_t stream, launch_graph::List* record);
 
-	void depthLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
-		const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const uint32_t* max_contrib,
-		const DepthSupervision& depth_sup, Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs,
-		float* dL_dopacity, float* dL_ddepth, cudaStream_t stream, launch_graph::List* record);
+	void auxLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
+		const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
+		const uint32_t* max_contrib, const DepthSupervision& depth_sup, const FlowSupervision& flow_sup,
+		Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity,
+		float* dL_ddepth, float2* dL_dflows2d, cudaStream_t stream, launch_graph::List* record);
 
 	void preprocessAndStep(int B, int P, int degree, const float3* means, const unsigned int* visibility_filter_bits,
 		const vec3* scales, const vec4* rotations, int width, int height, const float* tan_fovx, const float* tan_fovy,
 		const float* cx, const float* cy, const float* viewmatrix, const signed char* sh_rest,
 		const uint32_t* clamped_bits, const vec3* campos, const Mean2DConicColorGrad* dL_dmean2D_conic_color,
-		const float2* dL_dmean2D_abs, const float* dL_dopacity, const float* dL_ddepth,
+		const float2* dL_dmean2D_abs, const float* dL_dopacity, const float* dL_ddepth, const float2* dL_dflows2d,
 		const CameraImageIndices& image_indices, const ShAdamState& sh, const AdamStep& step,
 		const Temporal4DArgs& temporal, cudaStream_t stream, launch_graph::List* record);
 

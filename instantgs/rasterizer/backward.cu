@@ -746,7 +746,7 @@ __device__ __forceinline__ void zeroProjectedGradView(
 
 constexpr int kProjectedGradZeroThreads = 32;
 static_assert(kProjectedGradZeroThreads == 32, "projected gradient clearing uses one warp per block");
-template<int B, bool CLEAR_DEPTH>
+template<int B, bool CLEAR_DEPTH, bool CLEAR_FLOW>
 __global__ void __launch_bounds__(kProjectedGradZeroThreads) zeroVisibleProjectedGradsCUDA(
 	int P, const unsigned int* __restrict__ visibility_filter_bits, float* __restrict__ projected_grads,
 	float2* __restrict__ dL_dmean2D_abs, int* __restrict__ entropy_counts, int* __restrict__ entropy_reset)
@@ -770,6 +770,12 @@ __global__ void __launch_bounds__(kProjectedGradZeroThreads) zeroVisibleProjecte
 			projected_grads[projected_grads::opacityOffset(B, P) + splat] = 0.f;
 			if constexpr (CLEAR_DEPTH)
 				projected_grads[projected_grads::depthOffset(B, P) + splat] = 0.f;
+			if constexpr (CLEAR_FLOW)
+			{
+				const size_t fbase = projected_grads::flowOffset(B, P, CLEAR_DEPTH) + 2u * (size_t)splat;
+				projected_grads[fbase + 0] = 0.f;
+				projected_grads[fbase + 1] = 0.f;
+			}
 		}
 	}
 }
@@ -790,13 +796,14 @@ cudaError_t BACKWARD::uploadRenderBackground(const uint32_t (&words)[NUM_CHANNEL
 }
 
 void CudaRasterizer::clearProjectedGrads(int B, int P, const unsigned int* visibility_filter_bits, float* projected_grads,
-	float2* dL_dmean2D_abs, bool clear_depth, int* entropy_counts, int* entropy_reset, float* entropy_reciprocals,
-	cudaStream_t stream, launch_graph::List* record)
+	float2* dL_dmean2D_abs, bool clear_depth, bool clear_flow, int* entropy_counts, int* entropy_reset,
+	float* entropy_reciprocals, cudaStream_t stream, launch_graph::List* record)
 {
 	dispatchBatch<1>(B, [&](auto b) {
 		constexpr int NB = decltype(b)::value;
-		const auto kernel = clear_depth ? zeroVisibleProjectedGradsCUDA<NB, true>
-			: zeroVisibleProjectedGradsCUDA<NB, false>;
+		const auto kernel = clear_depth
+			? (clear_flow ? zeroVisibleProjectedGradsCUDA<NB, true, true> : zeroVisibleProjectedGradsCUDA<NB, true, false>)
+			: (clear_flow ? zeroVisibleProjectedGradsCUDA<NB, false, true> : zeroVisibleProjectedGradsCUDA<NB, false, false>);
 		launch_graph::launchOrRecord(stream, record, kernel, dim3(visibilityWords(P)),
 			dim3(kProjectedGradZeroThreads), 0u,
 			P, visibility_filter_bits, projected_grads, dL_dmean2D_abs, entropy_counts, entropy_reset);
@@ -816,19 +823,23 @@ __device__ __forceinline__ float warpSum32(float v)
 	return v;
 }
 
-template <bool ABS_GRAD>
-__global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
+template <bool HAS_DEPTH, bool HAS_FLOW, bool ABS_GRAD>
+__global__ void __launch_bounds__(BLOCK_SIZE) auxLossAndBackwardCUDA(
 	const int B, const int W, const int H, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
 	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const float* __restrict__ cov2D_depth,
-	const uint32_t* __restrict__ max_contrib, const __grid_constant__ DepthSupervision depth_sup,
+	const float2* __restrict__ flows2d, const uint32_t* __restrict__ max_contrib,
+	const __grid_constant__ DepthSupervision depth_sup, const __grid_constant__ FlowSupervision flow_sup,
 	Mean2DConicColorGrad* __restrict__ dL_dmean2D_conic_color, float2* __restrict__ dL_dmean2D_abs,
-	float* __restrict__ dL_dopacity, float* __restrict__ dL_ddepth)
+	float* __restrict__ dL_dopacity, float* __restrict__ dL_ddepth, float2* __restrict__ dL_dflows2d)
 {
 	if (pair_overflow::overflowed())
 		return;
 	const int cam = (int)blockIdx.z;
-	const float* const gt_ptr = depth_sup.gt_depth[cam];
-	if (gt_ptr == nullptr)
+	const float* const gt_depth_ptr = HAS_DEPTH ? depth_sup.gt_depth[cam] : nullptr;
+	const float* const gt_flow_ptr = HAS_FLOW ? flow_sup.gt_flow[cam] : nullptr;
+	const bool cam_depth = HAS_DEPTH && (gt_depth_ptr != nullptr);
+	const bool cam_flow = HAS_FLOW && (gt_flow_ptr != nullptr);
+	if (!cam_depth && !cam_flow)
 		return;
 
 	auto block = cg::this_thread_block();
@@ -847,23 +858,29 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 
 	const int x = (int)(tile_x * BLOCK_X + (tid % BLOCK_X));
 	const int y = (int)(tile_y * BLOCK_Y + (tid / BLOCK_X));
-	const int valid_w = depth_sup.valid_w[cam] > 0 ? depth_sup.valid_w[cam] : W;
-	const int valid_h = depth_sup.valid_h[cam] > 0 ? depth_sup.valid_h[cam] : H;
+	const int valid_w_d = depth_sup.valid_w[cam] > 0 ? depth_sup.valid_w[cam] : W;
+	const int valid_h_d = depth_sup.valid_h[cam] > 0 ? depth_sup.valid_h[cam] : H;
+	const int valid_w_f = flow_sup.valid_w[cam] > 0 ? flow_sup.valid_w[cam] : W;
+	const int valid_h_f = flow_sup.valid_h[cam] > 0 ? flow_sup.valid_h[cam] : H;
+	const int valid_w = cam_depth ? valid_w_d : valid_w_f;
+	const int valid_h = cam_depth ? valid_h_d : valid_h_f;
 	const bool inside = (x < valid_w && y < valid_h);
 	const float px = (float)x, py = (float)y;
 
 	__shared__ float2 s_xy[BLOCK_SIZE];
 	__shared__ float4 s_con_o[BLOCK_SIZE];
-	__shared__ float s_depth[BLOCK_SIZE];
+	__shared__ float s_depth[HAS_DEPTH ? BLOCK_SIZE : 1];
+	__shared__ float2 s_flow[HAS_FLOW ? BLOCK_SIZE : 1];
 	__shared__ uint32_t s_gid[BLOCK_SIZE];
 
 	constexpr float kInvConicScale = -2.0f / kLog2e;
 	float T = 1.0f;
 	float D = 0.0f;
+	float Fx = 0.0f, Fy = 0.0f;
 	int last_contrib = 0;
 	bool done = !inside;
 
-	// Pass 1: front-to-back FP32 accumulated projection depth (matches gsplat RGB+D).
+	// Pass 1: front-to-back FP32 accumulated projection depth and/or 2D optical flow.
 	for (int base = 0; base < tile_max; base += BLOCK_SIZE)
 	{
 		if (__syncthreads_and(done))
@@ -876,7 +893,10 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 			const float4 c = unpackConicOpacity(m);
 			s_xy[tid] = m.xy;
 			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
-			s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+			if constexpr (HAS_DEPTH)
+				s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+			if constexpr (HAS_FLOW)
+				s_flow[tid] = flows2d[gid];
 		}
 		block.sync();
 		const int chunk = min(BLOCK_SIZE, tile_max - base);
@@ -897,30 +917,63 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 				done = true;
 				break;
 			}
-			D = fmaf(alpha * T, s_depth[j], D);
+			const float w = alpha * T;
+			if constexpr (HAS_DEPTH)
+				D = fmaf(w, s_depth[j], D);
+			if constexpr (HAS_FLOW)
+			{
+				Fx = fmaf(w, s_flow[j].x, Fx);
+				Fy = fmaf(w, s_flow[j].y, Fy);
+			}
 			T = next_T;
 			last_contrib = base + j + 1;
 		}
 		block.sync();
 	}
 
-	// Exact Gauss4D disparity L1 pixel gradient: loss = (depth_w / (B * valid_h * valid_w)) * |1/D - gt_disp|.
 	float g_D = 0.0f;
-	if (inside && D > 1e-6f)
+	float g_Fx = 0.0f, g_Fy = 0.0f;
+	if (inside)
 	{
-		const float disp = 1.0f / D;
-		const float gt_disp = gt_ptr[(size_t)y * W + x];
-		const float diff = disp - gt_disp;
-		const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
-		const float scale = depth_sup.weight / (float)((size_t)B * (size_t)valid_h * (size_t)valid_w);
-		g_D = -scale * sgn / (D * D);
+		if constexpr (HAS_DEPTH)
+		{
+			if (cam_depth && D > 1e-6f)
+			{
+				const float disp = 1.0f / D;
+				const float gt_disp = gt_depth_ptr[(size_t)y * W + x];
+				const float diff = disp - gt_disp;
+				const float sgn = diff > 0.0f ? 1.0f : (diff < 0.0f ? -1.0f : 0.0f);
+				const float scale_d = depth_sup.weight / (float)((size_t)B * (size_t)valid_h_d * (size_t)valid_w_d);
+				g_D = -scale_d * sgn / (D * D);
+			}
+		}
+		if constexpr (HAS_FLOW)
+		{
+			if (cam_flow)
+			{
+				const size_t plane = (size_t)H * (size_t)W;
+				const size_t off = (size_t)y * W + x;
+				const float dfx = Fx - gt_flow_ptr[off];
+				const float dfy = Fy - gt_flow_ptr[plane + off];
+				const float epe = sqrtf(dfx * dfx + dfy * dfy + 1e-6f);
+				const float diag = sqrtf((float)((size_t)valid_h_f * (size_t)valid_h_f
+					+ (size_t)valid_w_f * (size_t)valid_w_f));
+				const float scale_f = flow_sup.weight
+					/ ((float)((size_t)B * (size_t)valid_h_f * (size_t)valid_w_f) * diag);
+				const float inv_epe = scale_f / epe;
+				g_Fx = inv_epe * dfx;
+				g_Fy = inv_epe * dfy;
+			}
+		}
 	}
-	if (!__syncthreads_or(g_D != 0.0f))
+	const bool has_pixel_grad = (g_D != 0.0f) || (g_Fx != 0.0f) || (g_Fy != 0.0f);
+	if (!__syncthreads_or(has_pixel_grad))
 		return;
 
-	// Pass 2: back-to-front FP32 gradient accumulation into projected_grads and dL_ddepth.
+	// Pass 2: back-to-front FP32 gradient accumulation into projected_grads, dL_ddepth, and dL_dflows2d.
 	float T_cur = T;
 	float accum_rec_D = 0.0f;
+	float accum_rec_Fx = 0.0f, accum_rec_Fy = 0.0f;
 	const float half_W = 0.5f * (float)W;
 	const float half_H = 0.5f * (float)H;
 
@@ -937,7 +990,10 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 			s_gid[tid] = gid;
 			s_xy[tid] = m.xy;
 			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
-			s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+			if constexpr (HAS_DEPTH)
+				s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+			if constexpr (HAS_FLOW)
+				s_flow[tid] = flows2d[gid];
 		}
 		block.sync();
 
@@ -948,9 +1004,10 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 			float dL_dca = 0.0f, dL_dcb = 0.0f, dL_dcc = 0.0f;
 			float dL_dabs_x = 0.0f, dL_dabs_y = 0.0f;
 			float dL_dop = 0.0f, dL_dz = 0.0f;
+			float dL_dfx = 0.0f, dL_dfy = 0.0f;
 			bool active = false;
 
-			if (g_D != 0.0f && contrib_idx < last_contrib)
+			if (has_pixel_grad && contrib_idx < last_contrib)
 			{
 				const float dx = s_xy[j].x - px;
 				const float dy = s_xy[j].y - py;
@@ -965,10 +1022,24 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 					{
 						active = true;
 						T_cur = fminf(1.0f, T_cur / (1.0f - alpha));
-						const float z_j = s_depth[j];
-						dL_dz = g_D * alpha * T_cur;
-						const float dL_dalpha = g_D * T_cur * (z_j - accum_rec_D);
-						accum_rec_D = fmaf(alpha, z_j - accum_rec_D, accum_rec_D);
+						float dL_dalpha = 0.0f;
+						if constexpr (HAS_DEPTH)
+						{
+							const float z_j = s_depth[j];
+							dL_dz = g_D * alpha * T_cur;
+							dL_dalpha += g_D * T_cur * (z_j - accum_rec_D);
+							accum_rec_D = fmaf(alpha, z_j - accum_rec_D, accum_rec_D);
+						}
+						if constexpr (HAS_FLOW)
+						{
+							const float2 f_j = s_flow[j];
+							const float w_at = alpha * T_cur;
+							dL_dfx = g_Fx * w_at;
+							dL_dfy = g_Fy * w_at;
+							dL_dalpha += T_cur * (g_Fx * (f_j.x - accum_rec_Fx) + g_Fy * (f_j.y - accum_rec_Fy));
+							accum_rec_Fx = fmaf(alpha, f_j.x - accum_rec_Fx, accum_rec_Fx);
+							accum_rec_Fy = fmaf(alpha, f_j.y - accum_rec_Fy, accum_rec_Fy);
+						}
 						if (raw_alpha <= kMaxAlpha)
 						{
 							const float dL_dpower = alpha * dL_dalpha;
@@ -998,7 +1069,13 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 				dL_dcb = warpSum32(dL_dcb);
 				dL_dcc = warpSum32(dL_dcc);
 				dL_dop = warpSum32(dL_dop);
-				dL_dz = warpSum32(dL_dz);
+				if constexpr (HAS_DEPTH)
+					dL_dz = warpSum32(dL_dz);
+				if constexpr (HAS_FLOW)
+				{
+					dL_dfx = warpSum32(dL_dfx);
+					dL_dfy = warpSum32(dL_dfy);
+				}
 				if constexpr (ABS_GRAD)
 				{
 					dL_dabs_x = warpSum32(dL_dabs_x);
@@ -1018,7 +1095,13 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 						if (dL_dabs_y != 0.0f) atomicAdd(&dL_dmean2D_abs[gid].y, dL_dabs_y);
 					}
 					if (dL_dop != 0.0f) atomicAdd(dL_dopacity + gid, dL_dop);
-					if (dL_dz != 0.0f) atomicAdd(dL_ddepth + gid, dL_dz);
+					if constexpr (HAS_DEPTH)
+						if (dL_dz != 0.0f) atomicAdd(dL_ddepth + gid, dL_dz);
+					if constexpr (HAS_FLOW)
+					{
+						if (dL_dfx != 0.0f) atomicAdd(&dL_dflows2d[gid].x, dL_dfx);
+						if (dL_dfy != 0.0f) atomicAdd(&dL_dflows2d[gid].y, dL_dfy);
+					}
 				}
 			}
 		}
@@ -1027,16 +1110,29 @@ __global__ void __launch_bounds__(BLOCK_SIZE) depthLossAndBackwardCUDA(
 }
 }
 
-void BACKWARD::depthLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
-	const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const uint32_t* max_contrib,
-	const DepthSupervision& depth_sup, Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs,
-	float* dL_dopacity, float* dL_ddepth, cudaStream_t stream, launch_graph::List* record)
+void BACKWARD::auxLossAndBackward(int B, int W, int H, const uint2* ranges, const uint32_t* point_list,
+	const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, const float2* flows2d,
+	const uint32_t* max_contrib, const DepthSupervision& depth_sup, const FlowSupervision& flow_sup,
+	Mean2DConicColorGrad* dL_dmean2D_conic_color, float2* dL_dmean2D_abs, float* dL_dopacity,
+	float* dL_ddepth, float2* dL_dflows2d, cudaStream_t stream, launch_graph::List* record)
 {
+	const bool hd = depth_sup.enabled() && cov2D_depth != nullptr && dL_ddepth != nullptr;
+	const bool hf = flow_sup.enabled() && flows2d != nullptr && dL_dflows2d != nullptr;
+	if (!hd && !hf)
+		return;
+	const bool ag = dL_dmean2D_abs != nullptr;
 	const dim3 grid(horizontalTiles(W), verticalTiles(H), (unsigned int)B);
-	const auto kernel = dL_dmean2D_abs != nullptr ? depthLossAndBackwardCUDA<true> : depthLossAndBackwardCUDA<false>;
-	launch_graph::launchOrRecord(stream, record, kernel, grid, dim3(BLOCK_SIZE), 0u,
-		B, W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, max_contrib, depth_sup,
-		dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, dL_ddepth);
+	auto launch = [&](auto kernel) {
+		launch_graph::launchOrRecord(stream, record, kernel, grid, dim3(BLOCK_SIZE), 0u,
+			B, W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, flows2d, max_contrib,
+			depth_sup, flow_sup, dL_dmean2D_conic_color, dL_dmean2D_abs, dL_dopacity, dL_ddepth, dL_dflows2d);
+	};
+	if (hd && hf)
+		ag ? launch(auxLossAndBackwardCUDA<true, true, true>) : launch(auxLossAndBackwardCUDA<true, true, false>);
+	else if (hd)
+		ag ? launch(auxLossAndBackwardCUDA<true, false, true>) : launch(auxLossAndBackwardCUDA<true, false, false>);
+	else
+		ag ? launch(auxLossAndBackwardCUDA<false, true, true>) : launch(auxLossAndBackwardCUDA<false, true, false>);
 }
 
 static size_t bucketSmemBytes(int shift)
@@ -1090,7 +1186,10 @@ void BACKWARD::loadTrainingKernels(int B, RenderVariant launched_variant)
 	loadKernels(kLoad, B > 1 ? renderKernel<true>(launched_variant) : renderKernel<false>(launched_variant));
 	dispatchBatch<1>(B, [](auto b) {
 		constexpr int batch = decltype(b)::value;
-		loadKernels(kLoad, zeroVisibleProjectedGradsCUDA<batch, false>, zeroVisibleProjectedGradsCUDA<batch, true>);
+		loadKernels(kLoad, zeroVisibleProjectedGradsCUDA<batch, false, false>,
+			zeroVisibleProjectedGradsCUDA<batch, true, false>,
+			zeroVisibleProjectedGradsCUDA<batch, false, true>,
+			zeroVisibleProjectedGradsCUDA<batch, true, true>);
 	});
 	loadStepKernels(B);
 }
