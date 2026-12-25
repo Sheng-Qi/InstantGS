@@ -196,17 +196,28 @@ __global__ void stepCameraPoseAdamCUDA(int B, const __grid_constant__ CameraPose
 	}
 
 	const float reg_scale = (float)count / (float)B;
+	// Per-camera Adam step count ensures exact bias correction even when each camera is only sampled in a fraction of batches.
+	float inv_bc1 = args.inv_bc1;
+	float inv_bc2_sqrt = args.inv_bc2_sqrt;
+	if (args.pose_steps != nullptr)
+	{
+		const int step_c = args.pose_steps[c] + 1;
+		args.pose_steps[c] = step_c;
+		const double sc = static_cast<double>(step_c);
+		inv_bc1 = static_cast<float>(1.0 / (1.0 - pow(static_cast<double>(args.beta1), sc)));
+		inv_bc2_sqrt = static_cast<float>(1.0 / sqrt(1.0 - pow(static_cast<double>(args.beta2), sc)));
+	}
 	#pragma unroll
 	for (int i = 0; i < 3; ++i)
 	{
 		const float gr = g_w[i] + 2.0f * args.rot_reg_weight * w[i] * reg_scale;
 		fp32AdamScalarPose(w[i], args.delta_rot_m1[c * 3 + i], args.delta_rot_v2[c * 3 + i], gr,
-			args.rot_lr, args.beta1, args.beta2, args.eps, args.inv_bc1, args.inv_bc2_sqrt);
+			args.rot_lr, args.beta1, args.beta2, args.eps, inv_bc1, inv_bc2_sqrt);
 		args.delta_rot[c * 3 + i] = w[i];
 
 		const float gt = g_tw2c[i] + 2.0f * args.trans_reg_weight * dt[i] * reg_scale;
 		fp32AdamScalarPose(dt[i], args.delta_trans_m1[c * 3 + i], args.delta_trans_v2[c * 3 + i], gt,
-			args.trans_lr, args.beta1, args.beta2, args.eps, args.inv_bc1, args.inv_bc2_sqrt);
+			args.trans_lr, args.beta1, args.beta2, args.eps, inv_bc1, inv_bc2_sqrt);
 		args.delta_trans[c * 3 + i] = dt[i];
 	}
 }

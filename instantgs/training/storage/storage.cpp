@@ -419,6 +419,8 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
   storage.num_pose_cameras = settings.num_pose_cameras;
   storage.cam_rot_lr = settings.cam_rot_lr;
   storage.cam_trans_lr = settings.cam_trans_lr;
+  storage.cam_rot_lr_decay = settings.cam_rot_lr_decay;
+  storage.cam_trans_lr_decay = settings.cam_trans_lr_decay;
   storage.cam_rot_reg = settings.cam_rot_reg;
   storage.cam_trans_reg = settings.cam_trans_reg;
   storage.init_pose_R0 = settings.init_pose_R0;

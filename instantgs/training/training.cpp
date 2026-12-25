@@ -283,6 +283,7 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
     scene_args.bg_grid_v2 = at::zeros_like(scene_args.bg_grid_params);
   }
   // Initialize optional 6-DoF Camera Pose optimization (train_camera=true)
+  scene_args.total_iterations = std::max(1, static_cast<int>(inputs.schedule.density_plan.steps.size()));
   if (storage.num_pose_cameras > 0 && storage.init_pose_R0.defined() && storage.init_pose_R0.numel() > 0) {
     scene_args.num_pose_cameras = storage.num_pose_cameras;
     scene_args.pose_R0 = storage.init_pose_R0.to(fopts).contiguous();
@@ -294,9 +295,12 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
     scene_args.delta_trans = at::zeros({storage.num_pose_cameras, 3}, fopts);
     scene_args.delta_trans_m1 = at::zeros({storage.num_pose_cameras, 3}, fopts);
     scene_args.delta_trans_v2 = at::zeros({storage.num_pose_cameras, 3}, fopts);
+    scene_args.pose_steps = at::zeros({storage.num_pose_cameras}, fopts.dtype(at::kInt));
     scene_args.pose_grad = at::zeros({storage.num_pose_cameras, 12}, fopts);
     scene_args.cam_rot_lr = static_cast<float>(storage.cam_rot_lr);
     scene_args.cam_trans_lr = static_cast<float>(storage.cam_trans_lr);
+    scene_args.cam_rot_lr_decay = static_cast<float>(storage.cam_rot_lr_decay);
+    scene_args.cam_trans_lr_decay = static_cast<float>(storage.cam_trans_lr_decay);
     scene_args.cam_rot_reg = static_cast<float>(storage.cam_rot_reg);
     scene_args.cam_trans_reg = static_cast<float>(storage.cam_trans_reg);
   }

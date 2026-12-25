@@ -66,10 +66,13 @@ struct TrainingSceneArgs
 	at::Tensor pose_R0, pose_T0, view_to_pose_cam;
 	at::Tensor delta_rot, delta_rot_m1, delta_rot_v2;
 	at::Tensor delta_trans, delta_trans_m1, delta_trans_v2;
+	at::Tensor pose_steps;
 	at::Tensor pose_grad;
 	at::Tensor stacked_views, stacked_centers;
 	float cam_rot_lr = 0.0f, cam_trans_lr = 0.0f;
+	float cam_rot_lr_decay = 0.2f, cam_trans_lr_decay = 0.2f;
 	float cam_rot_reg = 1e-4f, cam_trans_reg = 1e-4f;
+	int total_iterations = 1;
 };
 
 struct TrainingDrawArgs

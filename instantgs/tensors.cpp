@@ -277,6 +277,7 @@ CameraPoseArgs buildCameraPoseArgs(const TrainingSceneArgs& s, const TrainingDra
 	a.delta_rot_v2 = s.delta_rot_v2.data_ptr<float>();
 	a.delta_trans_m1 = s.delta_trans_m1.data_ptr<float>();
 	a.delta_trans_v2 = s.delta_trans_v2.data_ptr<float>();
+	a.pose_steps = s.pose_steps.defined() ? s.pose_steps.data_ptr<int>() : nullptr;
 	a.pose_grad = s.pose_grad.data_ptr<float>();
 	a.stacked_views = s.stacked_views.defined() ? s.stacked_views.data_ptr<float>() : nullptr;
 	a.stacked_centers = s.stacked_centers.defined() ? s.stacked_centers.data_ptr<float>() : nullptr;
@@ -294,11 +295,15 @@ CameraPoseArgs buildCameraPoseArgs(const TrainingSceneArgs& s, const TrainingDra
 	if (optimizer != nullptr)
 	{
 		const double step_idx = static_cast<double>(std::max<unsigned int>(optimizer->step.adam_step, 1u));
-		a.beta1 = s.beta1;
-		a.beta2 = s.beta2;
+		const double frac = std::min(1.0, std::max(0.0, step_idx / static_cast<double>(std::max(s.total_iterations, 1))));
+		a.rot_lr = s.cam_rot_lr * static_cast<float>(std::pow(static_cast<double>(s.cam_rot_lr_decay), frac));
+		a.trans_lr = s.cam_trans_lr * static_cast<float>(std::pow(static_cast<double>(s.cam_trans_lr_decay), frac));
+		// Use standard smooth Adam betas (0.9, 0.999) for 6-DoF camera pose (matches PyTorch opt_camera).
+		a.beta1 = 0.9f;
+		a.beta2 = 0.999f;
 		a.eps = s.eps;
-		a.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(s.beta1), step_idx)));
-		a.inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(s.beta2), step_idx)));
+		a.inv_bc1 = static_cast<float>(1.0 / (1.0 - std::pow(static_cast<double>(a.beta1), step_idx)));
+		a.inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(static_cast<double>(a.beta2), step_idx)));
 	}
 	return a;
 }

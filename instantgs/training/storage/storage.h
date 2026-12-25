@@ -231,6 +231,7 @@ struct TrainingStorage {
 	// Native 6-DoF Camera Pose optimization (train_camera=true)
 	int num_pose_cameras = 0;
 	double cam_rot_lr = 0.0, cam_trans_lr = 0.0;
+	double cam_rot_lr_decay = 0.2, cam_trans_lr_decay = 0.2;
 	double cam_rot_reg = 1e-4, cam_trans_reg = 1e-4;
 	at::Tensor init_pose_R0, init_pose_T0, view_to_pose_cam;
 	std::map<std::pair<bool, bool>, GatherGroups> gather_groups;
@@ -258,6 +259,7 @@ struct StorageSettings {
 	at::Tensor init_bg_grid_params;
 	int num_pose_cameras = 0;
 	double cam_rot_lr = 0.0, cam_trans_lr = 0.0;
+	double cam_rot_lr_decay = 0.2, cam_trans_lr_decay = 0.2;
 	double cam_rot_reg = 1e-4, cam_trans_reg = 1e-4;
 	at::Tensor init_pose_R0, init_pose_T0, view_to_pose_cam;
 };

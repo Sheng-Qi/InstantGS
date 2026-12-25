@@ -17,6 +17,7 @@ struct CameraPoseArgs
 	float* delta_rot_v2 = nullptr;      // [C, 3]
 	float* delta_trans_m1 = nullptr;    // [C, 3]
 	float* delta_trans_v2 = nullptr;    // [C, 3]
+	int* pose_steps = nullptr;          // [C] per-camera Adam visit step count
 	float* pose_grad = nullptr;         // [C, 12]: 9 for dL/d(R_w2c row-major), 3 for dL/d(t_w2c)
 	float* stacked_views = nullptr;     // [S, 16] column-major W2C (world_view_transform)
 	float* stacked_centers = nullptr;   // [S, 3] camera_center = -R_w2c^T @ t_w2c

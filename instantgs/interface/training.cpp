@@ -111,6 +111,7 @@ void bindTrainingStorage(py::module_& gaussian_model)
         opt_tensor("init_bg_grid_params"),
         opt_int("num_pose_cameras", 0),
         opt_double("cam_rot_lr", 0.0), opt_double("cam_trans_lr", 0.0),
+        opt_double("cam_rot_lr_decay", 0.2), opt_double("cam_trans_lr_decay", 0.2),
         opt_double("cam_rot_reg", 1e-4), opt_double("cam_trans_reg", 1e-4),
         opt_tensor("init_pose_R0"), opt_tensor("init_pose_T0"), opt_tensor("view_to_pose_cam")};
     return createTrainingStorage(model, settings, {.structure = structure, .densification = densification},
