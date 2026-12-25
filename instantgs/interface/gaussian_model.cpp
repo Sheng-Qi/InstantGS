@@ -230,12 +230,48 @@ at::Tensor covariance(const GaussianParameters& p, float modifier)
   return out;
 }
 
+GaussianParameters fromTensors(const at::Tensor& xyz, const at::Tensor& opacity, const at::Tensor& scaling,
+    const at::Tensor& rotation, const at::Tensor& dc, const at::Tensor& sh_rest_float,
+    const std::optional<at::Tensor>& t_center, const std::optional<at::Tensor>& t_scale,
+    const std::optional<at::Tensor>& motions)
+{
+  const auto parameter = [](const at::Tensor& t) { return t.detach().to(kParamDtype).contiguous(); };
+  auto xyz_c = parameter(xyz);
+  const int64_t n = xyz_c.size(0);
+  at::Tensor cols;
+  if (sh_rest_float.defined() && sh_rest_float.numel() > 0) {
+    // Input sh_rest_float is [N, K, 3]; shRestFromPly expects [N, 3 * 15] in [N, C=3, K=15] order.
+    auto f = sh_rest_float.detach().to(xyz_c.options()).contiguous();
+    const int64_t k = f.size(1);
+    if (k < kShRestCoefficients)
+      f = at::constant_pad_nd(f, {0, 0, 0, kShRestCoefficients - k}, 0);
+    else if (k > kShRestCoefficients)
+      f = f.slice(1, 0, kShRestCoefficients);
+    cols = f.transpose(1, 2).contiguous().view({n, kShRestValues});
+  } else {
+    cols = at::zeros({n, kShRestValues}, xyz_c.options());
+  }
+  auto sh_rest = shRestFromPly(cols, std::nullopt).detach();
+  auto tc = (t_center && t_center->defined() && t_center->numel() > 0)
+      ? parameter(*t_center).reshape({n, 1}).contiguous() : at::Tensor{};
+  auto ts = (t_scale && t_scale->defined() && t_scale->numel() > 0)
+      ? parameter(*t_scale).reshape({n, 1}).contiguous() : at::Tensor{};
+  auto mot = (motions && motions->defined() && motions->numel() > 0)
+      ? parameter(*motions).reshape({n, 3}).contiguous() : at::Tensor{};
+  return {xyz_c, parameter(opacity).reshape({n, 1}).contiguous(), parameter(scaling), parameter(rotation),
+          parameter(dc.reshape({n, 1, 3})), sh_rest, tc, ts, mot};
+}
+
 void bindModelParameters(py::module_& gaussian_model)
 {
   gaussian_model.def("pack_model_ply", &packModelPly);
   gaussian_model.def("load_model_ply", &loadModelPly);
   gaussian_model.def("features", &features, py::arg("parameters"), py::kw_only(), py::arg("include_dc"));
   gaussian_model.def("covariance", &covariance);
+  gaussian_model.def("from_tensors", &fromTensors, py::arg("xyz"), py::arg("opacity"), py::arg("scaling"),
+                py::arg("rotation"), py::arg("dc"), py::arg("sh_rest_float"),
+                py::arg("t_center") = std::nullopt, py::arg("t_scale") = std::nullopt,
+                py::arg("motions") = std::nullopt);
   gaussian_model.def("point_cloud_parameters", &pointCloudParameters, py::arg("points"), py::arg("colors"),
                 py::kw_only(), py::arg("opacity"), py::arg("sh_c0"));
   gaussian_model.def("point_cloud_parameters_4d", &pointCloudParameters4D, py::arg("points"), py::arg("colors"),
