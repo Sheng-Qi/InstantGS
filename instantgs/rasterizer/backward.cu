@@ -1072,10 +1072,6 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxBackwardBucketCUDA(
 	auto block = cg::this_thread_block();
 	const uint32_t tid = block.thread_rank();
 	const uint32_t lane = tid & 31u;
-	const uint32_t warp = tid >> 5;
-	constexpr int kWarps = BLOCK_SIZE / 32;
-	constexpr int kMaxRegs = 11;
-	__shared__ float s_red[kWarps][kMaxRegs];
 	__shared__ float2 s_xy[1 << kMaxBucketShift];
 	__shared__ float4 s_con_o[1 << kMaxBucketShift];
 	__shared__ float s_depth[HAS_DEPTH ? (1 << kMaxBucketShift) : 1];
@@ -1244,9 +1240,8 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxBackwardBucketCUDA(
 				}
 			}
 
-			// Block-wide 4-warp reduction -> only 1 single relaxed atomic per Gaussian per bucket!
-			const bool block_active = __syncthreads_or(active);
-			if (block_active)
+			// Warp-level reduction with ZERO block barriers inside the Gaussian loop!
+			if (__any_sync(kFullMask, active))
 			{
 				dL_dmx = warpSum32(dL_dmx);
 				dL_dmy = warpSum32(dL_dmy);
@@ -1259,37 +1254,26 @@ __global__ void __launch_bounds__(BLOCK_SIZE) auxBackwardBucketCUDA(
 				if constexpr (ABS_GRAD) { dL_dabs_x = warpSum32(dL_dabs_x); dL_dabs_y = warpSum32(dL_dabs_y); }
 				if (lane == 0u)
 				{
-					s_red[warp][0] = dL_dmx; s_red[warp][1] = dL_dmy;
-					s_red[warp][2] = dL_dca; s_red[warp][3] = dL_dcb; s_red[warp][4] = dL_dcc;
-					s_red[warp][5] = dL_dop;
-					s_red[warp][6] = dL_dz;
-					s_red[warp][7] = dL_dfx; s_red[warp][8] = dL_dfy;
-					s_red[warp][9] = dL_dabs_x; s_red[warp][10] = dL_dabs_y;
-				}
-				block.sync();
-				if (tid < kMaxRegs)
-				{
-					float sum = s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
-					if (sum != 0.0f)
+					const uint32_t gid = s_gid[j];
+					if (dL_dmx != 0.0f) atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.x, dL_dmx);
+					if (dL_dmy != 0.0f) atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.y, dL_dmy);
+					if (dL_dca != 0.0f) atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.x, dL_dca);
+					if (dL_dcb != 0.0f) atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.y, dL_dcb);
+					if (dL_dcc != 0.0f) atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.z, dL_dcc);
+					if (dL_dop != 0.0f) atomicAddRelaxed(dL_dopacity + gid, dL_dop);
+					if constexpr (HAS_DEPTH)
+						if (dL_dz != 0.0f) atomicAddRelaxed(dL_ddepth + gid, dL_dz);
+					if constexpr (HAS_FLOW)
 					{
-						const uint32_t gid = s_gid[j];
-						switch (tid)
-						{
-						case 0: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.x, sum); break;
-						case 1: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dmean2D.y, sum); break;
-						case 2: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.x, sum); break;
-						case 3: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.y, sum); break;
-						case 4: atomicAddRelaxed(&dL_dmean2D_conic_color[gid].dL_dconic2D.z, sum); break;
-						case 5: atomicAddRelaxed(dL_dopacity + gid, sum); break;
-						case 6: if constexpr (HAS_DEPTH) atomicAddRelaxed(dL_ddepth + gid, sum); break;
-						case 7: if constexpr (HAS_FLOW) atomicAddRelaxed(&dL_dflows2d[gid].x, sum); break;
-						case 8: if constexpr (HAS_FLOW) atomicAddRelaxed(&dL_dflows2d[gid].y, sum); break;
-						case 9: if constexpr (ABS_GRAD) atomicAddRelaxed(&dL_dmean2D_abs[gid].x, sum); break;
-						case 10: if constexpr (ABS_GRAD) atomicAddRelaxed(&dL_dmean2D_abs[gid].y, sum); break;
-						}
+						if (dL_dfx != 0.0f) atomicAddRelaxed(&dL_dflows2d[gid].x, dL_dfx);
+						if (dL_dfy != 0.0f) atomicAddRelaxed(&dL_dflows2d[gid].y, dL_dfy);
+					}
+					if constexpr (ABS_GRAD)
+					{
+						if (dL_dabs_x != 0.0f) atomicAddRelaxed(&dL_dmean2D_abs[gid].x, dL_dabs_x);
+						if (dL_dabs_y != 0.0f) atomicAddRelaxed(&dL_dmean2D_abs[gid].y, dL_dabs_y);
 					}
 				}
-				block.sync();
 			}
 		}
 		block.sync();

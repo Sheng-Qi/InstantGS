@@ -12,6 +12,7 @@ namespace
 constexpr float kLumaR = 0.299f;
 constexpr float kLumaG = 0.587f;
 constexpr float kLumaB = 0.114f;
+constexpr int kMaxGridW = 16;
 
 __device__ __forceinline__ size_t bilGridIndex(int cam, int ch, int w, int y, int x,
 	int GW, int GY, int GX)
@@ -78,34 +79,6 @@ __device__ __forceinline__ void sampleBilateralAffine(const float* __restrict__ 
 	}
 }
 
-__device__ __forceinline__ void accumulateBilateralGridGrad(float* __restrict__ grid_grad, int cam,
-	int GW, int GY, int GX, const TrilinearWeights& tw, const float (&ga)[12])
-{
-	const float w000 = tw.ww0 * tw.wy0 * tw.wx0;
-	const float w001 = tw.ww0 * tw.wy0 * tw.wx1;
-	const float w010 = tw.ww0 * tw.wy1 * tw.wx0;
-	const float w011 = tw.ww0 * tw.wy1 * tw.wx1;
-	const float w100 = tw.ww1 * tw.wy0 * tw.wx0;
-	const float w101 = tw.ww1 * tw.wy0 * tw.wx1;
-	const float w110 = tw.ww1 * tw.wy1 * tw.wx0;
-	const float w111 = tw.ww1 * tw.wy1 * tw.wx1;
-	#pragma unroll
-	for (int k = 0; k < 12; ++k)
-	{
-		const float g = ga[k];
-		if (g == 0.0f)
-			continue;
-		if (w000 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w0, tw.y0, tw.x0, GW, GY, GX), g * w000);
-		if (w001 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w0, tw.y0, tw.x1, GW, GY, GX), g * w001);
-		if (w010 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w0, tw.y1, tw.x0, GW, GY, GX), g * w010);
-		if (w011 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w0, tw.y1, tw.x1, GW, GY, GX), g * w011);
-		if (w100 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w1, tw.y0, tw.x0, GW, GY, GX), g * w100);
-		if (w101 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w1, tw.y0, tw.x1, GW, GY, GX), g * w101);
-		if (w110 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w1, tw.y1, tw.x0, GW, GY, GX), g * w110);
-		if (w111 != 0.0f) atomicAdd(grid_grad + bilGridIndex(cam, k, tw.w1, tw.y1, tw.x1, GW, GY, GX), g * w111);
-	}
-}
-
 __device__ __forceinline__ float loadExitTransmittance(const uint32_t* __restrict__ n_contrib,
 	int v, int H, int W, int y, int x)
 {
@@ -126,6 +99,19 @@ __device__ __forceinline__ float alphaGate(const ColorTransformArgs& args, const
 	if (args.use_alpha && args.fg_mask[v] != nullptr)
 		return byteToNormalized(args.fg_mask[v][(size_t)y * W + x]);
 	return 1.0f;
+}
+
+__device__ __forceinline__ void cellPixelRange(int g, int G, int vDim, int& lo, int& hi)
+{
+	if (G <= 1)
+	{
+		lo = 0;
+		hi = vDim - 1;
+		return;
+	}
+	const float inv = (float)vDim / (float)(G - 1);
+	lo = (g == 0) ? 0 : max(0, (int)floorf((float)(g - 1) * inv - 0.5f) - 1);
+	hi = (g == G - 1) ? (vDim - 1) : min(vDim - 1, (int)ceilf((float)(g + 1) * inv - 0.5f) + 1);
 }
 
 __global__ void colorTransformForwardCUDA(int B, int H, int W,
@@ -204,7 +190,172 @@ __global__ void colorTransformForwardCUDA(int B, int H, int W,
 	out_px2[base + 2u * px2_count] = __floats2half2_rn(b_out[0], b_out[1]);
 }
 
-__global__ void colorTransformBackwardCUDA(int B, int H, int W,
+// Contention-free cell-parallel bilateral grid gradient accumulation:
+// 1 block per (gx, gy, v) accumulates all 12*GW entries in shared memory, then emits ONE atomicAdd per entry.
+__global__ void __launch_bounds__(256) bilateralGridGradCellCUDA(int B, int H, int W,
+	const __half2* __restrict__ in_px2, const uint32_t* __restrict__ n_contrib,
+	const __half2* __restrict__ grad_px2, const __grid_constant__ ColorTransformArgs args)
+{
+	if (pair_overflow::overflowed())
+		return;
+	const int gx = (int)blockIdx.x;
+	const int gy = (int)blockIdx.y;
+	const int v = (int)blockIdx.z;
+	const int cid = args.camera_ids[v];
+	if (cid < 0 || cid >= args.num_cameras)
+		return;
+
+	const int GW = args.grid_W;
+	const int GY = args.grid_Y;
+	const int GX = args.grid_X;
+	const int n_smem = 12 * GW;
+	__shared__ float s_acc[12 * kMaxGridW];
+	for (int i = (int)threadIdx.x; i < n_smem; i += (int)blockDim.x)
+		s_acc[i] = 0.0f;
+	__syncthreads();
+
+	const int vW = args.valid_w[v] > 0 ? args.valid_w[v] : W;
+	const int vH = args.valid_h[v] > 0 ? args.valid_h[v] : H;
+	int x_lo, x_hi, y_lo, y_hi;
+	cellPixelRange(gx, GX, vW, x_lo, x_hi);
+	cellPixelRange(gy, GY, vH, y_lo, y_hi);
+	const int span_x = x_hi - x_lo + 1;
+	const int span_y = y_hi - y_lo + 1;
+	const int total_px = span_x * span_y;
+
+	const int px2_rows = pixel2Rows(H);
+	const size_t px2_count = (size_t)W * (size_t)px2_rows;
+	const size_t view_base = (size_t)v * 3u * px2_count;
+	const float inv_grad_scale = 1.0f / ((float)B * pixelGradientScale(H * W));
+
+	for (int idx = (int)threadIdx.x; idx < total_px; idx += (int)blockDim.x)
+	{
+		const int y = y_lo + idx / span_x;
+		const int x = x_lo + idx % span_x;
+		const size_t off = view_base + (size_t)(y >> 1) * W + x;
+		const __half2 hr = in_px2[off + 0u * px2_count];
+		const __half2 hg = in_px2[off + 1u * px2_count];
+		const __half2 hb = in_px2[off + 2u * px2_count];
+		const __half2 dhr = grad_px2[off + 0u * px2_count];
+		const __half2 dhg = grad_px2[off + 1u * px2_count];
+		const __half2 dhb = grad_px2[off + 2u * px2_count];
+		const bool odd = (y & 1) != 0;
+		const float r = odd ? __high2float(hr) : __low2float(hr);
+		const float g = odd ? __high2float(hg) : __low2float(hg);
+		const float b = odd ? __high2float(hb) : __low2float(hb);
+		const float dr = odd ? __high2float(dhr) : __low2float(dhr);
+		const float dg = odd ? __high2float(dhg) : __low2float(dhg);
+		const float db = odd ? __high2float(dhb) : __low2float(dhb);
+
+		const float alpha = alphaGate(args, n_contrib, v, H, W, y, x);
+		const float scale = alpha * inv_grad_scale;
+		const float sr = dr * scale, sg = dg * scale, sb = db * scale;
+		if (sr == 0.0f && sg == 0.0f && sb == 0.0f)
+			continue;
+
+		const TrilinearWeights tw = computeTrilinear((float)x, (float)y, r, g, b, vW, vH, GX, GY, GW);
+		const float wx = (tw.x0 == gx ? tw.wx0 : 0.0f) + (tw.x1 == gx ? tw.wx1 : 0.0f);
+		const float wy = (tw.y0 == gy ? tw.wy0 : 0.0f) + (tw.y1 == gy ? tw.wy1 : 0.0f);
+		const float wxy = wx * wy;
+		if (wxy == 0.0f)
+			continue;
+
+		const float ga[12] = {
+			sr * r, sr * g, sr * b, sr,
+			sg * r, sg * g, sg * b, sg,
+			sb * r, sb * g, sb * b, sb
+		};
+		const float w0_f = wxy * tw.ww0;
+		const float w1_f = wxy * tw.ww1;
+		#pragma unroll
+		for (int k = 0; k < 12; ++k)
+		{
+			if (w0_f != 0.0f) atomicAdd(s_acc + k * GW + tw.w0, ga[k] * w0_f);
+			if (w1_f != 0.0f) atomicAdd(s_acc + k * GW + tw.w1, ga[k] * w1_f);
+		}
+	}
+	__syncthreads();
+
+	for (int i = (int)threadIdx.x; i < n_smem; i += (int)blockDim.x)
+	{
+		const float val = s_acc[i];
+		if (val != 0.0f)
+		{
+			const int k = i / GW;
+			const int gw = i % GW;
+			atomicAdd(args.grad + bilGridIndex(cid, k, gw, gy, gx, GW, GY, GX), val);
+		}
+	}
+}
+
+// Block-reduced gradient accumulation for CameraColorTransform (12 params/cam).
+__global__ void __launch_bounds__(256) cameraColorGradBlockCUDA(int B, int H, int W,
+	const __half2* __restrict__ in_px2, const uint32_t* __restrict__ n_contrib,
+	const __half2* __restrict__ grad_px2, const __grid_constant__ ColorTransformArgs args)
+{
+	if (pair_overflow::overflowed())
+		return;
+	const int v = (int)blockIdx.y;
+	const int cid = args.camera_ids[v];
+	if (cid < 0 || cid >= args.num_cameras)
+		return;
+
+	__shared__ float s_acc[12];
+	if (threadIdx.x < 12)
+		s_acc[threadIdx.x] = 0.0f;
+	__syncthreads();
+
+	const int vW = args.valid_w[v] > 0 ? args.valid_w[v] : W;
+	const int vH = args.valid_h[v] > 0 ? args.valid_h[v] : H;
+	const int px2_rows = pixel2Rows(H);
+	const size_t px2_count = (size_t)W * (size_t)px2_rows;
+	const size_t view_base = (size_t)v * 3u * px2_count;
+	const float inv_grad_scale = 1.0f / ((float)B * pixelGradientScale(H * W));
+
+	float loc[12] = {};
+	const int total_px = vW * vH;
+	const int stride = (int)(gridDim.x * blockDim.x);
+	for (int idx = (int)(blockIdx.x * blockDim.x + threadIdx.x); idx < total_px; idx += stride)
+	{
+		const int y = idx / vW;
+		const int x = idx % vW;
+		const size_t off = view_base + (size_t)(y >> 1) * W + x;
+		const __half2 hr = in_px2[off + 0u * px2_count];
+		const __half2 hg = in_px2[off + 1u * px2_count];
+		const __half2 hb = in_px2[off + 2u * px2_count];
+		const __half2 dhr = grad_px2[off + 0u * px2_count];
+		const __half2 dhg = grad_px2[off + 1u * px2_count];
+		const __half2 dhb = grad_px2[off + 2u * px2_count];
+		const bool odd = (y & 1) != 0;
+		const float r = odd ? __high2float(hr) : __low2float(hr);
+		const float g = odd ? __high2float(hg) : __low2float(hg);
+		const float b = odd ? __high2float(hb) : __low2float(hb);
+		const float dr = odd ? __high2float(dhr) : __low2float(dhr);
+		const float dg = odd ? __high2float(dhg) : __low2float(dhg);
+		const float db = odd ? __high2float(dhb) : __low2float(dhb);
+		const float scale = alphaGate(args, n_contrib, v, H, W, y, x) * inv_grad_scale;
+		const float sr = dr * scale, sg = dg * scale, sb = db * scale;
+		loc[0] += sr * r; loc[1] += sr * g; loc[2] += sr * b; loc[3] += sr;
+		loc[4] += sg * r; loc[5] += sg * g; loc[6] += sg * b; loc[7] += sg;
+		loc[8] += sb * r; loc[9] += sb * g; loc[10] += sb * b; loc[11] += sb;
+	}
+	#pragma unroll
+	for (int k = 0; k < 12; ++k)
+	{
+		float wsum = loc[k];
+		#pragma unroll
+		for (int off_s = 16; off_s > 0; off_s >>= 1)
+			wsum += __shfl_down_sync(kFullMask, wsum, off_s);
+		if ((threadIdx.x & 31) == 0 && wsum != 0.0f)
+			atomicAdd(s_acc + k, wsum);
+	}
+	__syncthreads();
+	if (threadIdx.x < 12 && s_acc[threadIdx.x] != 0.0f)
+		atomicAdd(args.grad + (size_t)cid * 12u + threadIdx.x, s_acc[threadIdx.x]);
+}
+
+// Zero-atomic pixel VJP: overwrites grad_px2 with dL/d(raw_color).
+__global__ void colorTransformBackwardPixelsCUDA(int B, int H, int W,
 	const __half2* __restrict__ in_px2, const uint32_t* __restrict__ n_contrib,
 	__half2* __restrict__ grad_px2, const __grid_constant__ ColorTransformArgs args)
 {
@@ -232,9 +383,6 @@ __global__ void colorTransformBackwardCUDA(int B, int H, int W,
 
 	const int vW = args.valid_w[v] > 0 ? args.valid_w[v] : W;
 	const int vH = args.valid_h[v] > 0 ? args.valid_h[v] : H;
-	// grad_px2 is scaled by pixelGradientScale(H*W); unscale when accumulating parameter grads!
-	const float inv_grad_scale = 1.0f / (float)B / pixelGradientScale(H * W);
-
 	float r_in[2] = {__low2float(hr), __high2float(hr)};
 	float g_in[2] = {__low2float(hg), __high2float(hg)};
 	float b_in[2] = {__low2float(hb), __high2float(hb)};
@@ -266,11 +414,9 @@ __global__ void colorTransformBackwardCUDA(int B, int H, int W,
 				args.grid_X, args.grid_Y, args.grid_W);
 			float a[12], da_dw[12];
 			sampleBilateralAffine(args.params, cid, args.grid_W, args.grid_Y, args.grid_X, tw, a, da_dw);
-			// Direct affine VJP wrt input rgb
 			float dxr = a[0] * dyr + a[4] * dyg + a[8] * dyb;
 			float dxg = a[1] * dyr + a[5] * dyg + a[9] * dyb;
 			float dxb = a[2] * dyr + a[6] * dyg + a[10] * dyb;
-			// Luma guide VJP wrt input rgb
 			const float d_luma = dyr * (da_dw[0] * r + da_dw[1] * g + da_dw[2] * b + da_dw[3])
 				+ dyg * (da_dw[4] * r + da_dw[5] * g + da_dw[6] * b + da_dw[7])
 				+ dyb * (da_dw[8] * r + da_dw[9] * g + da_dw[10] * b + da_dw[11]);
@@ -280,17 +426,6 @@ __global__ void colorTransformBackwardCUDA(int B, int H, int W,
 			gr_out[m] = dxr + pass * dr;
 			gg_out[m] = dxg + pass * dg;
 			gb_out[m] = dxb + pass * db;
-
-			if (args.grad != nullptr && args.lr > 0.0f)
-			{
-				const float sr = dyr * inv_grad_scale, sg = dyg * inv_grad_scale, sb = dyb * inv_grad_scale;
-				const float ga[12] = {
-					sr * r, sr * g, sr * b, sr,
-					sg * r, sg * g, sg * b, sg,
-					sb * r, sb * g, sb * b, sb
-				};
-				accumulateBilateralGridGrad(args.grad, cid, args.grid_W, args.grid_Y, args.grid_X, tw, ga);
-			}
 		}
 		else
 		{
@@ -301,14 +436,6 @@ __global__ void colorTransformBackwardCUDA(int B, int H, int W,
 			gr_out[m] = dxr + pass * dr;
 			gg_out[m] = dxg + pass * dg;
 			gb_out[m] = dxb + pass * db;
-			if (args.grad != nullptr && args.lr > 0.0f)
-			{
-				const float sr = dyr * inv_grad_scale, sg = dyg * inv_grad_scale, sb = dyb * inv_grad_scale;
-				float* gdst = args.grad + (size_t)cid * 12u;
-				atomicAdd(gdst + 0, sr * r); atomicAdd(gdst + 1, sr * g); atomicAdd(gdst + 2, sr * b); atomicAdd(gdst + 3, sr);
-				atomicAdd(gdst + 4, sg * r); atomicAdd(gdst + 5, sg * g); atomicAdd(gdst + 6, sg * b); atomicAdd(gdst + 7, sg);
-				atomicAdd(gdst + 8, sb * r); atomicAdd(gdst + 9, sb * g); atomicAdd(gdst + 10, sb * b); atomicAdd(gdst + 11, sb);
-			}
 		}
 	}
 
@@ -443,60 +570,105 @@ __global__ void bgGridForwardCUDA(int B, int H, int W, const __grid_constant__ B
 	dst[2u * plane + off] = a[8] * r + a[9] * g + a[10] * b + a[11];
 }
 
-__global__ void bgGridBackwardCUDA(int B, int H, int W,
+// Contention-free cell-parallel background bilateral grid gradient accumulation.
+__global__ void __launch_bounds__(256) bgGridBackwardCellCUDA(int B, int H, int W,
 	const uint32_t* __restrict__ n_contrib, const __half2* __restrict__ dL_dx_px2,
 	const __grid_constant__ BgGridArgs args)
 {
 	if (pair_overflow::overflowed())
 		return;
-	const int x = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-	const int y = (int)(blockIdx.y * blockDim.y + threadIdx.y);
+	const int gx = (int)blockIdx.x;
+	const int gy = (int)blockIdx.y;
 	const int v = (int)blockIdx.z;
-	if (x >= W || y >= H || v >= B)
-		return;
 	const uint8_t* const src = args.bg_u8[v];
 	const int cid = args.camera_ids[v];
-	if (src == nullptr || cid < 0 || cid >= args.num_cameras || args.grad == nullptr || args.lr <= 0.0f)
+	if (src == nullptr || cid < 0 || cid >= args.num_cameras)
 		return;
+
+	const int GW = args.grid_W;
+	const int GY = args.grid_Y;
+	const int GX = args.grid_X;
+	const int n_smem = 12 * GW;
+	__shared__ float s_acc[12 * kMaxGridW];
+	for (int i = (int)threadIdx.x; i < n_smem; i += (int)blockDim.x)
+		s_acc[i] = 0.0f;
+	__syncthreads();
+
 	const int vW = args.valid_w[v] > 0 ? args.valid_w[v] : W;
 	const int vH = args.valid_h[v] > 0 ? args.valid_h[v] : H;
-	if (x >= vW || y >= vH)
-		return;
+	int x_lo, x_hi, y_lo, y_hi;
+	cellPixelRange(gx, GX, vW, x_lo, x_hi);
+	cellPixelRange(gy, GY, vH, y_lo, y_hi);
+	const int span_x = x_hi - x_lo + 1;
+	const int span_y = y_hi - y_lo + 1;
+	const int total_px = span_x * span_y;
 
 	const size_t plane = (size_t)H * (size_t)W;
-	const size_t off = (size_t)y * W + x;
-	if (args.trusted_mask[v] != nullptr && args.trusted_mask[v][off] == 0u)
-		return;
-
-	const float T = loadExitTransmittance(n_contrib, v, H, W, y, x);
-	if (T <= 0.0f)
-		return;
-
 	const int px2_rows = pixel2Rows(H);
 	const size_t px2_count = (size_t)W * (size_t)px2_rows;
-	const size_t base = (size_t)v * 3u * px2_count + (size_t)(y >> 1) * W + x;
-	const __half2 hr = dL_dx_px2[base + 0u * px2_count];
-	const __half2 hg = dL_dx_px2[base + 1u * px2_count];
-	const __half2 hb = dL_dx_px2[base + 2u * px2_count];
-	const float gr = (y & 1) ? __high2float(hr) : __low2float(hr);
-	const float gg = (y & 1) ? __high2float(hg) : __low2float(hg);
-	const float gb = (y & 1) ? __high2float(hb) : __low2float(hb);
-	const float scale = T / ((float)B * pixelGradientScale(H * W));
-	const float sr = gr * scale, sg = gg * scale, sb = gb * scale;
-	if (sr == 0.0f && sg == 0.0f && sb == 0.0f)
-		return;
+	const size_t view_base = (size_t)v * 3u * px2_count;
+	const float inv_grad_scale = 1.0f / ((float)B * pixelGradientScale(H * W));
 
-	const float r = byteToNormalized(src[0u * plane + off]);
-	const float g = byteToNormalized(src[1u * plane + off]);
-	const float b = byteToNormalized(src[2u * plane + off]);
-	const TrilinearWeights tw = computeTrilinear((float)x, (float)y, r, g, b, vW, vH,
-		args.grid_X, args.grid_Y, args.grid_W);
-	const float ga[12] = {
-		sr * r, sr * g, sr * b, sr,
-		sg * r, sg * g, sg * b, sg,
-		sb * r, sb * g, sb * b, sb
-	};
-	accumulateBilateralGridGrad(args.grad, cid, args.grid_W, args.grid_Y, args.grid_X, tw, ga);
+	for (int idx = (int)threadIdx.x; idx < total_px; idx += (int)blockDim.x)
+	{
+		const int y = y_lo + idx / span_x;
+		const int x = x_lo + idx % span_x;
+		const size_t off = (size_t)y * W + x;
+		if (args.trusted_mask[v] != nullptr && args.trusted_mask[v][off] == 0u)
+			continue;
+		const float T = loadExitTransmittance(n_contrib, v, H, W, y, x);
+		if (T <= 0.0f)
+			continue;
+
+		const size_t p_off = view_base + (size_t)(y >> 1) * W + x;
+		const __half2 hr = dL_dx_px2[p_off + 0u * px2_count];
+		const __half2 hg = dL_dx_px2[p_off + 1u * px2_count];
+		const __half2 hb = dL_dx_px2[p_off + 2u * px2_count];
+		const bool odd = (y & 1) != 0;
+		const float gr = odd ? __high2float(hr) : __low2float(hr);
+		const float gg = odd ? __high2float(hg) : __low2float(hg);
+		const float gb = odd ? __high2float(hb) : __low2float(hb);
+		const float scale = T * inv_grad_scale;
+		const float sr = gr * scale, sg = gg * scale, sb = gb * scale;
+		if (sr == 0.0f && sg == 0.0f && sb == 0.0f)
+			continue;
+
+		const float r = byteToNormalized(src[0u * plane + off]);
+		const float g = byteToNormalized(src[1u * plane + off]);
+		const float b = byteToNormalized(src[2u * plane + off]);
+		const TrilinearWeights tw = computeTrilinear((float)x, (float)y, r, g, b, vW, vH, GX, GY, GW);
+		const float wx = (tw.x0 == gx ? tw.wx0 : 0.0f) + (tw.x1 == gx ? tw.wx1 : 0.0f);
+		const float wy = (tw.y0 == gy ? tw.wy0 : 0.0f) + (tw.y1 == gy ? tw.wy1 : 0.0f);
+		const float wxy = wx * wy;
+		if (wxy == 0.0f)
+			continue;
+
+		const float ga[12] = {
+			sr * r, sr * g, sr * b, sr,
+			sg * r, sg * g, sg * b, sg,
+			sb * r, sb * g, sb * b, sb
+		};
+		const float w0_f = wxy * tw.ww0;
+		const float w1_f = wxy * tw.ww1;
+		#pragma unroll
+		for (int k = 0; k < 12; ++k)
+		{
+			if (w0_f != 0.0f) atomicAdd(s_acc + k * GW + tw.w0, ga[k] * w0_f);
+			if (w1_f != 0.0f) atomicAdd(s_acc + k * GW + tw.w1, ga[k] * w1_f);
+		}
+	}
+	__syncthreads();
+
+	for (int i = (int)threadIdx.x; i < n_smem; i += (int)blockDim.x)
+	{
+		const float val = s_acc[i];
+		if (val != 0.0f)
+		{
+			const int k = i / GW;
+			const int gw = i % GW;
+			atomicAdd(args.grad + bilGridIndex(cid, k, gw, gy, gx, GW, GY, GX), val);
+		}
+	}
 }
 
 __global__ void unpackPx2ToNchwCUDA(int B, int H, int W, const __half2* __restrict__ in_px2, __half* __restrict__ out_nchw)
@@ -507,8 +679,6 @@ __global__ void unpackPx2ToNchwCUDA(int B, int H, int W, const __half2* __restri
 	const int vc = (int)blockIdx.z;
 	if (x >= W || ry >= px2_rows || vc >= B * 3)
 		return;
-	const int v = vc / 3;
-	const int c = vc % 3;
 	const size_t px2_count = (size_t)W * (size_t)px2_rows;
 	const __half2 h = in_px2[(size_t)vc * px2_count + (size_t)ry * W + x];
 	const size_t plane = (size_t)H * (size_t)W;
@@ -555,10 +725,28 @@ void COLOR_TRANSFORM::backwardAndStep(int B, int H, int W, const __half2* in_px2
 {
 	if (args.mode == ColorTransformMode::kNone || args.params == nullptr)
 		return;
+	// 1. Accumulate parameter gradients FIRST while grad_px2 still holds dL/d(transformed).
+	if (args.lr > 0.0f && args.grad != nullptr)
+	{
+		if (args.mode == ColorTransformMode::kBilateral)
+		{
+			const dim3 cell_grid((unsigned int)args.grid_X, (unsigned int)args.grid_Y, (unsigned int)B);
+			launch_graph::launchOrRecord(stream, record, bilateralGridGradCellCUDA, cell_grid, dim3(256), 0u,
+				B, H, W, in_px2, n_contrib, grad_px2, args);
+		}
+		else
+		{
+			const dim3 red_grid(64u, (unsigned int)B, 1u);
+			launch_graph::launchOrRecord(stream, record, cameraColorGradBlockCUDA, red_grid, dim3(256), 0u,
+				B, H, W, in_px2, n_contrib, grad_px2, args);
+		}
+	}
+	// 2. Transform grad_px2 in-place to dL/d(raw_color) (zero atomics!).
 	const dim3 block(16, 16, 1);
 	const dim3 grid(blocksFor(W, 16), blocksFor(pixel2Rows(H), 16), (unsigned int)B);
-	launch_graph::launchOrRecord(stream, record, colorTransformBackwardCUDA, grid, block, 0u,
+	launch_graph::launchOrRecord(stream, record, colorTransformBackwardPixelsCUDA, grid, block, 0u,
 		B, H, W, in_px2, n_contrib, grad_px2, args);
+	// 3. Apply FP32 Adam + TV regularization on color transform parameters.
 	if (args.lr > 0.0f && args.grad != nullptr)
 	{
 		if (args.mode == ColorTransformMode::kBilateral)
@@ -594,21 +782,17 @@ void COLOR_TRANSFORM::bgGridForward(int B, int H, int W, const BgGridArgs& args,
 void COLOR_TRANSFORM::bgGridBackwardAndStep(int B, int H, int W, const uint32_t* n_contrib,
 	const __half2* dL_dx_px2, const BgGridArgs& args, cudaStream_t stream, launch_graph::List* record)
 {
-	if (!args.enabled || args.params == nullptr || args.grad == nullptr)
+	if (!args.enabled || args.params == nullptr || args.grad == nullptr || args.lr <= 0.0f)
 		return;
-	const dim3 block(16, 16, 1);
-	const dim3 grid(blocksFor(W, 16), blocksFor(H, 16), (unsigned int)B);
-	launch_graph::launchOrRecord(stream, record, bgGridBackwardCUDA, grid, block, 0u,
+	const dim3 cell_grid((unsigned int)args.grid_X, (unsigned int)args.grid_Y, (unsigned int)B);
+	launch_graph::launchOrRecord(stream, record, bgGridBackwardCellCUDA, cell_grid, dim3(256), 0u,
 		B, H, W, n_contrib, dL_dx_px2, args);
-	if (args.lr > 0.0f)
-	{
-		const int total = args.num_cameras * 12 * args.grid_W * args.grid_Y * args.grid_X;
-		launch_graph::launchOrRecord(stream, record, stepBilateralGridAdamCUDA,
-			dim3(blocksFor(total, 256)), dim3(256), 0u,
-			args.num_cameras, args.grid_W, args.grid_Y, args.grid_X,
-			args.params, args.grad, args.m1, args.v2, args.lr, args.tv_weight,
-			args.beta1, args.beta2, args.eps, args.inv_bc1, args.inv_bc2_sqrt);
-	}
+	const int total = args.num_cameras * 12 * args.grid_W * args.grid_Y * args.grid_X;
+	launch_graph::launchOrRecord(stream, record, stepBilateralGridAdamCUDA,
+		dim3(blocksFor(total, 256)), dim3(256), 0u,
+		args.num_cameras, args.grid_W, args.grid_Y, args.grid_X,
+		args.params, args.grad, args.m1, args.v2, args.lr, args.tv_weight,
+		args.beta1, args.beta2, args.eps, args.inv_bc1, args.inv_bc2_sqrt);
 }
 
 void COLOR_TRANSFORM::unpackPx2ToNchw(int B, int H, int W, const __half2* in_px2, __half* out_nchw, cudaStream_t stream)

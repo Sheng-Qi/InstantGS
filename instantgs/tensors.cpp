@@ -715,9 +715,11 @@ void backwardAndApplyAdam(Execution& execution, const ForwardContext& c, const a
 	if (has_depth || has_flow)
 	{
 		const unsigned int bucket_cap = static_cast<unsigned int>(c.bucket_word) >> FORWARD::kBucketShiftBits;
+		const int64_t pix_stride = 1 + (has_depth ? 2 : 0) + (has_flow ? 4 : 0);
+		const int64_t bkt_stride = 1 + (has_depth ? 1 : 0) + (has_flow ? 2 : 0);
 		auto& s_mut = const_cast<TrainingSceneArgs&>(s);
-		auto aux_pix = bufferPrefix(s_mut.aux_pix_buffer, (int64_t)B * H * W * 3, "aux pix");
-		auto aux_bkt = bufferPrefix(s_mut.aux_bucket_buffer, (int64_t)bucket_cap * 3 * BLOCK_SIZE, "aux bucket");
+		auto aux_pix = bufferPrefix(s_mut.aux_pix_buffer, (int64_t)B * H * W * pix_stride, "aux pix");
+		auto aux_bkt = bufferPrefix(s_mut.aux_bucket_buffer, (int64_t)bucket_cap * bkt_stride * BLOCK_SIZE, "aux bucket");
 		aux_pix_ptr = aux_pix.data_ptr<float>();
 		aux_bucket_ptr = aux_bkt.data_ptr<float>();
 	}
