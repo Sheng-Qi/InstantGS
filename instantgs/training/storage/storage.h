@@ -215,6 +215,8 @@ struct TrainingStorage {
 	bool is_4d = false;
 	double t_center_lr = 0.0, t_scale_lr = 0.0, motion_lr = 0.0;
 	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
+	double delta_time_lr = 0.0, time_reg_weight = 1e-4;
+	int num_time_cameras = 0;
 	std::map<std::pair<bool, bool>, GatherGroups> gather_groups;
 
 	const GatherGroups& gather(RetainedStatistics retain);
@@ -226,6 +228,8 @@ struct StorageSettings {
 	double probe_split_ratio_threshold, adam_beta1, adam_beta2, adam_eps, feature_lr, feature_rest_lr, opacity_lr;
 	double t_center_lr = 0.0, t_scale_lr = 0.0, motion_lr = 0.0;
 	double t_scale_min = -1e9, t_scale_weight = 0.0, reg_opacity_weight = 0.0;
+	double delta_time_lr = 0.0, time_reg_weight = 1e-4;
+	int num_time_cameras = 0;
 };
 
 std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters& model, const StorageSettings& settings,

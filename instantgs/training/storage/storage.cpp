@@ -397,6 +397,9 @@ std::shared_ptr<TrainingStorage> createTrainingStorage(const GaussianParameters&
   storage.t_scale_min = settings.t_scale_min;
   storage.t_scale_weight = settings.t_scale_weight;
   storage.reg_opacity_weight = settings.reg_opacity_weight;
+  storage.delta_time_lr = settings.delta_time_lr;
+  storage.time_reg_weight = settings.time_reg_weight;
+  storage.num_time_cameras = settings.num_time_cameras;
   auto& tensors = storage.tensors;
   auto& raster = storage.raster_bindings;
   raster.parameters = model;

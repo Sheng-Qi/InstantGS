@@ -25,6 +25,8 @@ struct Camera {
   at::Tensor bg_image;
   at::Tensor fg_mask;
   bool use_mask_composite = false;
+  at::Tensor depth_image;
+  int time_camera_id = -1;
 };
 
 struct ForwardSettings {
@@ -59,6 +61,7 @@ struct IterationSettings {
   bool use_sparse_adam;
   int sh_degree;
   float scale_reg;
+  float depth_weight = 0.0f;
 };
 
 struct IterationSettingsTable {

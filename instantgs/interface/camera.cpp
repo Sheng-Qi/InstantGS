@@ -171,20 +171,24 @@ void bindScene(py::module_& raster)
     .def(py::init([](int64_t uid, int height, int width, const at::Tensor& view, const at::Tensor& center,
                      at::Tensor rotation, float tx, float ty, at::Tensor image_stack, int64_t image_index,
                      at::Tensor target, float cx, float cy, int valid_height, int valid_width, float timestamp,
-                     std::optional<at::Tensor> bg_image, std::optional<at::Tensor> fg_mask, bool use_mask_composite) {
+                     std::optional<at::Tensor> bg_image, std::optional<at::Tensor> fg_mask, bool use_mask_composite,
+                     std::optional<at::Tensor> depth_image, int time_camera_id) {
       return Camera{uid, height, width, view.contiguous(), center.contiguous(), std::move(rotation),
                     tx, ty, ImageStackIndex{std::move(image_stack), image_index}, std::move(target),
                     cx, cy, valid_height, valid_width, timestamp,
                     bg_image ? bg_image->contiguous() : at::Tensor{},
                     fg_mask ? fg_mask->contiguous() : at::Tensor{},
-                    use_mask_composite};
+                    use_mask_composite,
+                    depth_image ? depth_image->contiguous() : at::Tensor{},
+                    time_camera_id};
     }),
     py::arg("uid"), py::arg("height"), py::arg("width"), py::arg("view"), py::arg("center"),
     py::arg("rotation"), py::arg("tx"), py::arg("ty"), py::arg("image_stack"), py::arg("image_index"),
     py::arg("target"), py::arg("cx") = -1.0f, py::arg("cy") = -1.0f,
     py::arg("valid_height") = -1, py::arg("valid_width") = -1, py::arg("timestamp") = 0.0f,
     py::arg("bg_image") = std::nullopt, py::arg("fg_mask") = std::nullopt,
-    py::arg("use_mask_composite") = false)
+    py::arg("use_mask_composite") = false,
+    py::arg("depth_image") = std::nullopt, py::arg("time_camera_id") = -1)
     .def_readonly("uid", &Camera::uid)
     .def_readonly("world_view_transform", &Camera::world_view_transform)
     .def_readonly("camera_center", &Camera::camera_center)

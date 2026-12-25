@@ -167,6 +167,8 @@ struct PreprocessArgs
 	const float* t_scale;
 	const float* motions;
 	float timestamps[kMaxBatchViews];
+	const float* delta_time;
+	int time_camera_ids[kMaxBatchViews];
 	Mean2DConicOpacity* means2D_conic_opacity;
 	RGBOpacity* rgb_opacity;
 	dim3 grid;
@@ -288,7 +290,9 @@ __device__ __forceinline__ bool preprocessGaussian(const PreprocessArgs& a, cons
 	float trbf = 1.0f;
 	if (a.t_center != nullptr)
 	{
-		const float dt = a.timestamps[cam] - a.t_center[idx];
+		const int tcam = a.time_camera_ids[cam];
+		const float ts = a.timestamps[cam] + (a.delta_time != nullptr && tcam >= 0 ? a.delta_time[tcam] : 0.0f);
+		const float dt = ts - a.t_center[idx];
 		const float inv_ts = exp2Approx(-a.t_scale[idx] * kLog2e);
 		const float dt_s = dt * inv_ts;
 		const float dt_s2 = dt_s * dt_s;
@@ -571,7 +575,7 @@ void FORWARD::preprocess(
 		reinterpret_cast<const vec3*>(scene.dc), scene.sh_rest, clamped_bits,
 		cams.viewmatrix, reinterpret_cast<const vec3*>(cams.campos), scene.compact_box_mult,
 		lastPixelCentre(W, H), offGridBounds(out.grid, scene.compact_box_mult), {}, cams.image_indices,
-		scene.t_center, scene.t_scale, scene.motions, {},
+		scene.t_center, scene.t_scale, scene.motions, {}, cams.delta_time, {-1, -1, -1, -1, -1, -1, -1, -1},
 		out.means2D_conic_opacity, out.rgb_opacity,
 		out.grid, out.tiles_touched, out.cov2D_depth, out.visibility_filter_bits,
 		out.point_list_keys_ids_unsorted, out.emit_counter, out.emit_cap, out.depth_scale, out.packed_begin_bit,
@@ -581,6 +585,7 @@ void FORWARD::preprocess(
 		args.intrinsics[v] = viewIntrinsics(W, H, cams.tan_fovx[v], cams.tan_fovy[v],
 			cams.cx != nullptr ? cams.cx[v] : -1.0f, cams.cy != nullptr ? cams.cy[v] : -1.0f);
 		args.timestamps[v] = cams.timestamps != nullptr ? cams.timestamps[v] : 0.0f;
+		args.time_camera_ids[v] = cams.time_camera_ids != nullptr ? cams.time_camera_ids[v] : -1;
 	}
 	const PreprocessKernel kernel = batch
 		? (emit ? preprocessCUDA<true, true> : preprocessCUDA<false, true>)
@@ -1540,6 +1545,83 @@ void FORWARD::fillBackground(const int W, const int H, const float* bg_color, vo
 
 template void FORWARD::fillBackground<FORWARD::Variant::kRender>(int, int, const float*, void*, cudaStream_t);
 template void FORWARD::fillBackground<FORWARD::Variant::kRenderFP16>(int, int, const float*, void*, cudaStream_t);
+
+__global__ void __launch_bounds__(BLOCK_SIZE) renderDepthCUDA(
+	const int W, const int H, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
+	const Mean2DConicOpacity* __restrict__ means2D_conic_opacity, const float* __restrict__ cov2D_depth,
+	float* __restrict__ out_depth)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t tid = block.thread_rank();
+	const uint32_t tile_x = blockIdx.x;
+	const uint32_t tile_y = blockIdx.y;
+	const uint32_t tile_id = tile_y * gridDim.x + tile_x;
+	const int x = (int)(tile_x * BLOCK_X + (tid % BLOCK_X));
+	const int y = (int)(tile_y * BLOCK_Y + (tid / BLOCK_X));
+	const bool inside = (x < W && y < H);
+	const uint2 range = ranges[tile_id];
+	const int count = (int)(range.y - range.x);
+
+	__shared__ float2 s_xy[BLOCK_SIZE];
+	__shared__ float4 s_con_o[BLOCK_SIZE];
+	__shared__ float s_depth[BLOCK_SIZE];
+
+	constexpr float kInvConicScale = -2.0f / kLog2e;
+	float T = 1.0f;
+	float D = 0.0f;
+	bool done = !inside;
+	const float px = (float)x, py = (float)y;
+
+	for (int base = 0; base < count; base += BLOCK_SIZE)
+	{
+		if (__syncthreads_and(done))
+			break;
+		const int idx = base + (int)tid;
+		if (idx < count)
+		{
+			const uint32_t gid = point_list[range.x + idx];
+			const Mean2DConicOpacity m = means2D_conic_opacity[gid];
+			const float4 c = unpackConicOpacity(m);
+			s_xy[tid] = m.xy;
+			s_con_o[tid] = make_float4(c.x * kInvConicScale, c.y * kInvConicScale, c.z * kInvConicScale, c.w);
+			s_depth[tid] = cov2D_depth[(size_t)gid * kCov2DDepthFloats + kViewDepth];
+		}
+		block.sync();
+		const int chunk = min(BLOCK_SIZE, count - base);
+		for (int j = 0; !done && j < chunk; ++j)
+		{
+			const float dx = s_xy[j].x - px;
+			const float dy = s_xy[j].y - py;
+			const float4 co = s_con_o[j];
+			const float power = -0.5f * (co.x * dx * dx + co.z * dy * dy) - co.y * dx * dy;
+			if (power > 0.0f)
+				continue;
+			const float alpha = fminf(kMaxAlpha, co.w * expf(power));
+			if (alpha < (1.0f / 256.0f))
+				continue;
+			const float next_T = T * (1.0f - alpha);
+			if (next_T < (1.0f / 8192.0f))
+			{
+				done = true;
+				break;
+			}
+			D = fmaf(alpha * T, s_depth[j], D);
+			T = next_T;
+		}
+		block.sync();
+	}
+	if (inside)
+		out_depth[(size_t)y * W + x] = D;
+}
+
+void FORWARD::renderDepth(int W, int H, const uint2* ranges, const uint32_t* point_list,
+	const Mean2DConicOpacity* means2D_conic_opacity, const float* cov2D_depth, float* out_depth,
+	cudaStream_t stream)
+{
+	const dim3 grid(horizontalTiles(W), verticalTiles(H), 1);
+	launch_graph::launchKernel(stream, renderDepthCUDA, grid, dim3(BLOCK_SIZE), 0u,
+		W, H, ranges, point_list, means2D_conic_opacity, cov2D_depth, out_depth);
+}
 
 
 

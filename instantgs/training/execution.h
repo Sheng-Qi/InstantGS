@@ -44,6 +44,9 @@ struct TrainingSceneArgs
 	float t_center_lr = 0.0f, t_scale_lr = 0.0f, motion_lr = 0.0f;
 	float beta1 = 0.9f, beta2 = 0.999f, eps = 1e-8f;
 	float t_scale_min = -1e9f, t_scale_weight = 0.0f, reg_opacity_weight = 0.0f;
+	// Optional per-camera learnable time offsets (train_time=true).
+	at::Tensor delta_time, delta_time_m1, delta_time_v2, delta_time_grad;
+	float delta_time_lr = 0.0f, time_reg_weight = 1e-4f;
 };
 
 struct TrainingDrawArgs
@@ -51,9 +54,10 @@ struct TrainingDrawArgs
 	at::Tensor viewmatrix, campos;
 	std::vector<float> tan_fovx, tan_fovy;
 	std::vector<float> cx, cy, timestamps;
-	std::vector<int> valid_heights, valid_widths;
-	std::vector<at::Tensor> bg_images, fg_masks;
+	std::vector<int> valid_heights, valid_widths, time_camera_ids;
+	std::vector<at::Tensor> bg_images, fg_masks, depth_images;
 	uint32_t mask_composite_bits = 0u;
+	float depth_weight = 0.0f;
 	std::vector<int64_t> image_indices;
 	int image_height = 0;
 	int image_width = 0;

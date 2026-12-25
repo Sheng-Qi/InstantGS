@@ -72,7 +72,8 @@ struct TrainingInputs {
 
 struct RasterBuffers : ForwardScratch {
   explicit RasterBuffers(const at::TensorOptions& options);
-  void reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics);
+  void reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics,
+      bool depth_supervision = false);
   const TrainingPixels& pixels(const DrawShape& shape);
 
   at::Tensor projected_grads, cov_buffer, color, gradient;

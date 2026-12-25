@@ -1,5 +1,6 @@
 #include "training/training.h"
 #include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #include <algorithm>
 #include <chrono>
 #include <limits>
@@ -45,7 +46,8 @@ RasterBuffers::RasterBuffers(const at::TensorOptions& options)
       color(at::empty({0}, options.dtype(at::kHalf))),
       gradient(at::empty({0}, options.dtype(at::kHalf))) {}
 
-void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics)
+void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussian_count, bool freq_statistics,
+    bool depth_supervision)
 {
   std::set<DrawShape> shapes;
   for (const auto& draw : draws) {
@@ -63,11 +65,12 @@ void RasterBuffers::reserve(const std::vector<CameraDraw>& draws, int64_t gaussi
   }
   const auto max_splats = max_batch * gaussian_count;
   const auto geometry_bytes = CudaRasterizer::requiredGeometryStateBytes(static_cast<size_t>(max_splats));
-  const auto projected_grads_size = projected_grads::atomicFloats(max_batch, static_cast<int>(gaussian_count));
+  const auto projected_grads_size = projected_grads::atomicFloats(max_batch, static_cast<int>(gaussian_count),
+      depth_supervision);
   ReserveStateBufferCUDA(geom, static_cast<int64_t>(geometry_bytes), "geometry");
   ReserveStateBufferCUDA(projected_grads, static_cast<int64_t>(projected_grads_size), "projected gradients");
   ReserveStateBufferCUDA(img, image_state_bytes, "image");
-  if (freq_statistics)
+  if (freq_statistics || depth_supervision)
     ReserveStateBufferCUDA(cov_buffer, kCov2DDepthFloats * max_splats, "covariance and depth");
   for (auto* pixels : {&color, &gradient})
     if (pixels->numel() < pixel_elements)
@@ -192,7 +195,12 @@ TrainingState::TrainingState(const TrainingInputs& inputs, const TrainingGaussia
                  static_cast<float>(storage.motion_lr),
                  static_cast<float>(adam.beta1), static_cast<float>(adam.beta2), static_cast<float>(adam.eps),
                  static_cast<float>(storage.t_scale_min), static_cast<float>(storage.t_scale_weight),
-                 static_cast<float>(storage.reg_opacity_weight)},
+                 static_cast<float>(storage.reg_opacity_weight),
+                 storage.num_time_cameras > 0 ? at::zeros({storage.num_time_cameras}, inputs.background.options().dtype(at::kFloat)) : at::Tensor{},
+                 storage.num_time_cameras > 0 ? at::zeros({storage.num_time_cameras}, inputs.background.options().dtype(at::kFloat)) : at::Tensor{},
+                 storage.num_time_cameras > 0 ? at::zeros({storage.num_time_cameras}, inputs.background.options().dtype(at::kFloat)) : at::Tensor{},
+                 storage.num_time_cameras > 0 ? at::zeros({storage.num_time_cameras}, inputs.background.options().dtype(at::kFloat)) : at::Tensor{},
+                 static_cast<float>(storage.delta_time_lr), static_cast<float>(storage.time_reg_weight)},
       loss(inputs.loss), bg_color(inputs.bg_color),
       downscaled_release_iteration(inputs.schedule.density_plan.downscaled_release_iteration),
       tail(std::move(tail)), sh_degree(inputs.sh_degree), final_sh_degree(inputs.schedule.settings.steps.back().sh_degree),
@@ -231,6 +239,7 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
   arguments.degree = settings.sh_degree;
   arguments.freq_statistics = settings.collect_frequency_stats;
   arguments.abs_grad = settings.collect_densification_stats;
+  arguments.depth_weight = settings.depth_weight;
   if (view_count > 1)
     std::tie(arguments.viewmatrix, arguments.campos) = draws.stacked_transforms;
   std::vector<at::Tensor> targets;
@@ -256,6 +265,8 @@ inline TrainingCameraBatch TrainingState::makeCameraBatch(const CameraDraw& draw
     arguments.valid_widths.push_back(viewpoint_cam.valid_width > 0 ? viewpoint_cam.valid_width : width);
     arguments.bg_images.push_back(viewpoint_cam.bg_image);
     arguments.fg_masks.push_back(viewpoint_cam.fg_mask);
+    arguments.depth_images.push_back(viewpoint_cam.depth_image);
+    arguments.time_camera_ids.push_back(viewpoint_cam.time_camera_id);
     if (viewpoint_cam.use_mask_composite && viewpoint_cam.fg_mask.defined() && viewpoint_cam.fg_mask.numel() > 0)
       arguments.mask_composite_bits |= (1u << (targets.size()));
     targets.push_back(viewpoint_cam.target);
@@ -342,9 +353,13 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
       std::move(inputs.batches), std::move(inputs.cameras), std::move(inputs.stacked), settings);
   const auto device = c10::cuda::current_device();
   bool has_spatial_bg = false;
-  for (const auto& cam : draws.selected_cameras)
+  bool has_depth = false;
+  for (const auto& cam : draws.selected_cameras) {
     if (cam.bg_image.defined() && cam.bg_image.numel() > 0)
       has_spatial_bg = true;
+    if (cam.depth_image.defined() && cam.depth_image.numel() > 0)
+      has_depth = true;
+  }
   CudaRasterizer::setRenderBackground(device, r, g, b, has_spatial_bg);
   CudaRasterizer::prepareTrainingRoutes(device, draws.variants);
   TORCH_CHECK(statisticsWindowsFit(draws, density_plan), "statistics window must be below 65536 views, got more");
@@ -357,7 +372,7 @@ std::shared_ptr<TrainingState> prepareTrainingState(TrainingInputs inputs)
   training_state->tile_orders.assign(layout.tiles.size(), TileOrderState{});
   training_state->optimizer.registerSh(training_state->sh_adam, gaussians.live, training_state->adam);
   releaseParameterScratch(gaussians.storage);
-  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0);
+  training_state->buffers.reserve(draws.camera_draws, gaussians.live, draws.freq_draw_count != 0, has_depth);
   prewarmTrainingKernels(draws, density_plan, gaussians.probes);
   const auto cache = timedStructureTensors(structure_camera_groups, training_state->structure_tensor_time_sec);
   training_state->prepareCameraBatches(layout, draws, cache, density_plan, inputs.seed);

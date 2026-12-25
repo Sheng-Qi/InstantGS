@@ -48,15 +48,36 @@ __host__ __device__ __forceinline__ size_t opacityOffset(const int B, const int 
 {
 	return (size_t)B * P * (kRecordFloats + kAbsFloats);
 }
-__host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P)
+__host__ __device__ __forceinline__ size_t depthOffset(const int B, const int P)
 {
 	return opacityOffset(B, P) + (size_t)B * (size_t)P;
+}
+__host__ __device__ __forceinline__ size_t atomicFloats(const int B, const int P, const bool with_depth = false)
+{
+	return opacityOffset(B, P) + (size_t)B * (size_t)P * (with_depth ? 2u : 1u);
 }
 }
 
 struct SpatialBg
 {
 	const uint8_t* ptr[kMaxBatchViews] = {};
+};
+
+struct DepthSupervision
+{
+	const float* gt_depth[kMaxBatchViews] = {};
+	int valid_h[kMaxBatchViews] = {};
+	int valid_w[kMaxBatchViews] = {};
+	float weight = 0.0f;
+	bool enabled() const
+	{
+		if (!(weight > 0.0f))
+			return false;
+		for (int v = 0; v < kMaxBatchViews; ++v)
+			if (gt_depth[v] != nullptr)
+				return true;
+		return false;
+	}
 };
 
 struct Temporal4DArgs
@@ -71,6 +92,14 @@ struct Temporal4DArgs
 	float* motions_m1 = nullptr;
 	float* motions_v2 = nullptr;
 	float timestamps[kMaxBatchViews] = {};
+	float* delta_time = nullptr;
+	float* delta_time_m1 = nullptr;
+	float* delta_time_v2 = nullptr;
+	float* delta_time_grad = nullptr;
+	int num_time_cameras = 0;
+	int time_camera_ids[kMaxBatchViews] = {-1, -1, -1, -1, -1, -1, -1, -1};
+	float delta_time_lr = 0.0f;
+	float time_reg_weight = 1e-4f;
 	float t_center_lr = 0.0f;
 	float t_scale_lr = 0.0f;
 	float motion_lr = 0.0f;
@@ -125,7 +154,7 @@ namespace CudaRasterizer
 	void setRenderBackground(int device, float red, float green, float blue, bool force_background = false);
 
 	void clearProjectedGrads(int B, int P, const unsigned int* visibility_filter_bits, float* projected_grads,
-		float2* dL_dmean2D_abs, int* entropy_counts, int* entropy_reset, float* entropy_reciprocals,
+		float2* dL_dmean2D_abs, bool clear_depth, int* entropy_counts, int* entropy_reset, float* entropy_reciprocals,
 		cudaStream_t stream, launch_graph::List* record);
 
 	class Rasterizer
@@ -143,6 +172,8 @@ namespace CudaRasterizer
 			const float* cx = nullptr;
 			const float* cy = nullptr;
 			const float* timestamps = nullptr;
+			const float* delta_time = nullptr;
+			const int* time_camera_ids = nullptr;
 		};
 
 		struct GaussianInputs
@@ -199,7 +230,8 @@ namespace CudaRasterizer
 		static void backward(const Cameras& cams, const GaussianInputs& scene, const ImageSettings& image,
 			int sort_capacity, int bucket_word, const unsigned int* visibility_filter_bits, StateBuffers<char*> buffers,
 			const __half2* out_color, const uint32_t* dL_dpixels_px2, float* dL_dmean2D_conic_color,
-			float* dL_dmean2D_abs, float* dL_dopacity, float* cov2D_depth, int pair_slot,
+			float* dL_dmean2D_abs, float* dL_dopacity, float* dL_ddepth, float* freq_cov2D_depth,
+			const float* depth_cov2D_depth, const DepthSupervision& depth_sup, int pair_slot,
 			const ShAdamState& sh, const AdamStep& step, const Temporal4DArgs& temporal,
 			uint32_t freq_transmittance_gate, int device, cudaStream_t stream, launch_graph::List* record);
 
@@ -210,6 +242,10 @@ namespace CudaRasterizer
 		static void forwardRender(const ResizeBuffers& buffers, const Cameras& cams,
 			const GaussianInputs& scene, const ImageSettings& image, void* out_color,
 			int device, cudaStream_t stream);
+
+		static void forwardRenderDepth(const ResizeBuffers& buffers, const Cameras& cams,
+			const GaussianInputs& scene, const ImageSettings& image, void* out_color, float* out_depth,
+			float* cov2D_depth, int device, cudaStream_t stream);
 
 		// Draws once and returns its pair slot (-1: none); a slot that renderOverflowed reports needs forwardRender.
 		static int forwardRenderDeferred(const ResizeBuffers& buffers, const Cameras& cams, const GaussianInputs& scene,

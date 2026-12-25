@@ -44,9 +44,10 @@ CompiledSchedule readSchedule(const py::object& schedule)
         .ema_order = static_cast<EmaOrder>(ema), .optimizer_prune_fraction = fraction});
   }
   for (auto item : settings) {
-    auto [batch, freq, stats, entropy, sparse, degree, reg] =
-        item.cast<std::tuple<int, bool, bool, double, bool, int, float>>();
-    result.settings.steps.push_back({batch, freq, stats, entropy, sparse, degree, reg});
+    const auto tup = item.cast<py::tuple>();
+    const float depth_weight = tup.size() > 7 ? tup[7].cast<float>() : 0.0f;
+    result.settings.steps.push_back({tup[0].cast<int>(), tup[1].cast<bool>(), tup[2].cast<bool>(),
+        tup[3].cast<double>(), tup[4].cast<bool>(), tup[5].cast<int>(), tup[6].cast<float>(), depth_weight});
   }
   return result;
 }
@@ -80,11 +81,15 @@ void bindTrainingStorage(py::module_& gaussian_model)
     auto opt_double = [&](const char* name, double fallback) {
       return py::hasattr(opt, name) ? opt.attr(name).cast<double>() : fallback;
     };
+    auto opt_int = [&](const char* name, int fallback) {
+      return py::hasattr(opt, name) ? opt.attr(name).cast<int>() : fallback;
+    };
     const StorageSettings settings{opt.attr("probe_split_ratio_threshold").cast<double>(),
         opt.attr("adam_beta1").cast<double>(), opt.attr("adam_beta2").cast<double>(), opt.attr("adam_eps").cast<double>(),
         opt.attr("feature_lr").cast<double>(), opt.attr("feature_rest_lr").cast<double>(), opt.attr("opacity_lr").cast<double>(),
         opt_double("t_center_lr", 0.0), opt_double("t_scale_lr", 0.0), opt_double("motion_lr", 0.0),
-        opt_double("t_scale_min", -1e9), opt_double("t_scale_weight", 0.0), opt_double("reg_opacity_weight", 0.0)};
+        opt_double("t_scale_min", -1e9), opt_double("t_scale_weight", 0.0), opt_double("reg_opacity_weight", 0.0),
+        opt_double("delta_time_lr", 0.0), opt_double("time_reg_weight", 1e-4), opt_int("num_time_cameras", 0)};
     return createTrainingStorage(model, settings, {.structure = structure, .densification = densification},
                                  capacity, xyz_lr, scaling_lr, rotation_lr);
   }, py::arg("model"), py::arg("opt"), py::kw_only(), py::arg("structure"), py::arg("densification"),
@@ -99,6 +104,7 @@ void bindTrainingState(py::module_& raster)
   py::class_<TrainingState, std::shared_ptr<TrainingState>>(raster, "TrainingState")
     .def_static("prepare", &prepare)
     .def_property_readonly("state_buffer_bytes", [](const TrainingState&) { return StateBufferBytesCUDA(); })
+    .def_property_readonly("delta_time", [](const TrainingState& state) { return state.scene_args.delta_time; })
     .def_readonly("structure_tensor_time_sec", &TrainingState::structure_tensor_time_sec)
     .def("train_step", &TrainingState::train_step, py::arg("iteration"))
     .def("densify_and_prune", &TrainingState::densify_and_prune, py::arg("iteration"))
