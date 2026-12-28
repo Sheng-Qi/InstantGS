@@ -1167,7 +1167,8 @@ __device__ __forceinline__ uint32_t storeTile(const cg::thread_block& block, con
 		last = 0u;
 	if constexpr (kStoresTraining<VARIANT>)
 	{
-		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, cub::Max());
+		struct MaxOp { __device__ __forceinline__ uint32_t operator()(uint32_t a, uint32_t b) const { return a > b ? a : b; } };
+		last = BlockReduce(temp_storage).Reduce(last & kContributorMask, MaxOp{});
 		if (block.thread_rank() == 0)
 		{
 			max_contrib[tile_id] = last;

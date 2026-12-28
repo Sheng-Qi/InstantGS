@@ -18,17 +18,28 @@ struct SortPolicy
 	static constexpr cub::RadixSortStoreAlgorithm STORE_ALGORITHM = cub::RADIX_SORT_STORE_DIRECT;
 };
 using HistogramPolicy = SortPolicy::HistogramPolicy;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+using HistogramAgent = cub::detail::radix_sort::AgentRadixSortHistogram<HistogramPolicy, false, KeyT, OffsetT>;
+#else
 using HistogramAgent = cub::AgentRadixSortHistogram<HistogramPolicy, false, KeyT, OffsetT>;
+#endif
 
 constexpr int kOnesweepBlockThreads = kRadixDigits;
 struct FixedTileScaling
 {
 	enum { BLOCK_THREADS = kOnesweepBlockThreads, ITEMS_PER_THREAD = kTileItems / kOnesweepBlockThreads };
 };
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+using OnesweepAgent = cub::detail::radix_sort::AgentRadixSortOnesweep<cub::AgentRadixSortOnesweepPolicy<kOnesweepBlockThreads,
+	FixedTileScaling::ITEMS_PER_THREAD, KeyT, SortPolicy::RANK_NUM_PARTS, SortPolicy::RANK_ALGORITHM,
+	SortPolicy::SCAN_ALGORITHM, SortPolicy::STORE_ALGORITHM, kRadixBits, FixedTileScaling>,
+	false, KeyT, cub::NullType, OffsetT, PortionOffsetT>;
+#else
 using OnesweepAgent = cub::AgentRadixSortOnesweep<cub::AgentRadixSortOnesweepPolicy<kOnesweepBlockThreads,
 	FixedTileScaling::ITEMS_PER_THREAD, KeyT, SortPolicy::RANK_NUM_PARTS, SortPolicy::RANK_ALGORITHM,
 	SortPolicy::SCAN_ALGORITHM, SortPolicy::STORE_ALGORITHM, kRadixBits, FixedTileScaling>,
 	false, KeyT, cub::NullType, OffsetT, PortionOffsetT>;
+#endif
 static_assert(kTileItems == OnesweepAgent::TILE_ITEMS, "radix_sort.h: tile items of the onesweep agent");
 constexpr int kHistogramBlockThreads = HistogramPolicy::BLOCK_THREADS;
 
